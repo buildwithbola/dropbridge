@@ -92,4 +92,6 @@ export interface BridgeSnapshot {
   errorMessage: string | null;
   wakeLockActive: boolean;
   signalingConnected: boolean;
+  hasBond: boolean;
+  pairSecret: string;
 }

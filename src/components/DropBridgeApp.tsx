@@ -285,11 +285,10 @@ export function DropBridgeApp() {
     const host = isLocalhost && lanIp ? lanIp : originInfo.hostname;
     const portSuffix = originInfo.port ? `:${originInfo.port}` : "";
     const code = snapshot.displayCode || snapshot.roomCode;
-    const secret = engineRef.current?.getHostPairSecret();
     const query = code ? `?join=${encodeURIComponent(code)}` : "";
-    const hash = code && secret ? `#k=${encodeURIComponent(secret)}` : "";
+    const hash = code && snapshot.pairSecret ? `#k=${encodeURIComponent(snapshot.pairSecret)}` : "";
     return `${originInfo.protocol}//${host}${portSuffix}/bridge${query}${hash}`;
-  }, [isLocalhost, lanIp, originInfo, snapshot.displayCode, snapshot.roomCode]);
+  }, [isLocalhost, lanIp, originInfo, snapshot.displayCode, snapshot.roomCode, snapshot.pairSecret]);
 
   const handleFilesSelected = (files: FileList | File[]) => {
     engineRef.current?.sendFiles(files);

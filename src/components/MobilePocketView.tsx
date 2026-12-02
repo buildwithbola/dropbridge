@@ -88,20 +88,23 @@ export function MobilePocketView({
   const [mobileTab, setMobileTab] = useState<"feed" | "history" | "pair">("pair");
 
   const isConnected = snapshot.connectionState === "connected";
-  const isLinking =
-    snapshot.connectionState === "handshaking" ||
-    snapshot.connectionState === "joining" ||
-    snapshot.connectionState === "reconnecting";
+  const isPairedWorkspace = isConnected || snapshot.hasBond;
+  const showBlockingLoader =
+    !snapshot.hasBond &&
+    snapshot.items.length === 0 &&
+    (snapshot.connectionState === "handshaking" ||
+      snapshot.connectionState === "joining" ||
+      snapshot.connectionState === "reconnecting");
 
-  // Automatically snap straight to the Live Feed the instant a device connects!
+  // Snap to Live Feed once paired and NEVER kick paired users back to Pair during background handshakes
   useEffect(() => {
-    if (isConnected) {
-      setMobileTab("feed");
-    } else if (mobileTab === "feed") {
+    if (isPairedWorkspace && snapshot.connectionState === "connected") {
+      setMobileTab((prev) => (prev === "history" ? prev : "feed"));
+    } else if (!isPairedWorkspace && mobileTab === "feed") {
       setMobileTab("pair");
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isConnected]);
+  }, [isPairedWorkspace, snapshot.connectionState]);
 
   const activeTransfer = snapshot.items.find(
     (item): item is FileTransferItem =>
@@ -159,7 +162,7 @@ export function MobilePocketView({
       {/* TOP SAPPHIRE POCKET STAGE — Compact when Connected so Live Feed sits immediately above the fold! */}
       <section
         className={`db-sapphire-grid relative rounded-b-[26px] px-4 text-white shadow-lg transition-all ${
-          isConnected ? "pt-3.5 pb-4" : "pt-4 pb-6"
+          isPairedWorkspace ? "pt-3.5 pb-4" : "pt-4 pb-6"
         }`}
       >
         {/* Mobile Header — Strictly fits 375px with generous breathing room */}
@@ -168,7 +171,7 @@ export function MobilePocketView({
             <DropBridgeLogo variant="dark-bg" size="sm" />
           </Link>
           <div className="flex items-center gap-1.5 shrink-0">
-            {isConnected && (
+            {isPairedWorkspace && (
               <button
                 type="button"
                 onClick={onDisconnect}
@@ -190,8 +193,8 @@ export function MobilePocketView({
           </div>
         </header>
 
-        {/* CONNECTED COMPACT DOCK (Leaves ~68% of screen height immediately for the Live Feed!) */}
-        {isConnected ? (
+        {/* CONNECTED / PAIRED COMPACT DOCK (Leaves ~68% of screen height immediately for the Live Feed!) */}
+        {isPairedWorkspace ? (
           <div className="mt-3 space-y-2.5">
             {/* Compact Status Strip — Clean 2-line hierarchy with zero clipping at 375px */}
             <div className="flex items-center gap-3 rounded-2xl border border-white/12 bg-white/[0.07] px-3 py-2.5">
@@ -211,18 +214,20 @@ export function MobilePocketView({
                       ? "Transferring…"
                       : snapshot.transportMode === "standby-inbox"
                       ? "Paired · Send Anytime"
+                      : snapshot.connectionState !== "connected"
+                      ? "Connecting Direct…"
                       : "Transfer Ready"}
                   </h1>
                   <span
                     className={`inline-flex shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold ${
-                      snapshot.transportMode === "standby-inbox"
+                      snapshot.transportMode === "standby-inbox" || snapshot.connectionState !== "connected"
                         ? "border-sky-400/35 bg-sky-400/18 text-sky-100"
                         : "border-emerald-400/30 bg-emerald-400/15 text-emerald-100"
                     }`}
                   >
                     <span
                       className={`h-1.5 w-1.5 rounded-full animate-pulse ${
-                        snapshot.transportMode === "standby-inbox"
+                        snapshot.transportMode === "standby-inbox" || snapshot.connectionState !== "connected"
                           ? "bg-sky-400"
                           : "bg-emerald-400"
                       }`}
@@ -233,6 +238,8 @@ export function MobilePocketView({
                       ? "Direct P2P"
                       : snapshot.transportMode === "standby-inbox"
                       ? "Offline Drop"
+                      : snapshot.connectionState !== "connected"
+                      ? "Direct Sync"
                       : "Relay E2EE"}
                   </span>
                 </div>
@@ -241,6 +248,8 @@ export function MobilePocketView({
                     ? `${activeTransfer.name} · ${formatSpeed(activeTransfer.speedBps)}`
                     : snapshot.transportMode === "standby-inbox"
                     ? `${snapshot.remotePeer?.name || "Laptop"} is away · Encrypted queue delivers when opened`
+                    : snapshot.connectionState !== "connected"
+                    ? `Linking live with ${snapshot.remotePeer?.name || "Laptop"}…`
                     : `Connected to ${snapshot.remotePeer?.name || "Laptop"} · Lossless`}
                 </p>
               </div>
@@ -304,7 +313,7 @@ export function MobilePocketView({
               </form>
             )}
           </div>
-        ) : isLinking ? (
+        ) : showBlockingLoader ? (
           <div className="mt-4">
             <BridgePulseLoader
               onDark
@@ -344,7 +353,7 @@ export function MobilePocketView({
         {/* Segmented Navigation Bar (Live Feed | History | Code) */}
         <div className="flex items-center justify-between gap-2">
           <div className="inline-flex flex-1 rounded-2xl border border-[var(--db-border)] bg-[var(--db-card)] p-1 shadow-2xs">
-            {isConnected ? (
+            {isPairedWorkspace ? (
               <>
                 <button
                   type="button"
@@ -414,8 +423,8 @@ export function MobilePocketView({
           </div>
         </div>
 
-        {/* TAB 1: LIVE FEED (Default whenever Connected!) */}
-        {mobileTab === "feed" && isConnected && (
+        {/* TAB 1: LIVE FEED (Default whenever Paired/Connected!) */}
+        {mobileTab === "feed" && isPairedWorkspace && (
           <div className="flex flex-1 flex-col space-y-2.5">
             {(completedIncomingFiles.length >= 2 || snapshot.items.length > 0) && (
               <div className="flex items-center justify-between gap-2">

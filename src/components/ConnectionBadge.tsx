@@ -8,6 +8,7 @@ interface ConnectionBadgeProps {
   connectionState: ConnectionState;
   transportMode: TransportMode;
   peerName?: string | null;
+  hasBond?: boolean;
   onDarkSurface?: boolean;
 }
 
@@ -15,6 +16,7 @@ export function ConnectionBadge({
   connectionState,
   transportMode,
   peerName,
+  hasBond = false,
   onDarkSurface = false,
 }: ConnectionBadgeProps) {
   if (connectionState === "connected") {
@@ -57,6 +59,24 @@ export function ConnectionBadge({
     connectionState === "joining" ||
     connectionState === "reconnecting"
   ) {
+    if (hasBond) {
+      return (
+        <div
+          className={`inline-flex items-center gap-2 rounded-full px-3 py-1.5 text-xs font-medium border ${
+            onDarkSurface
+              ? "border-sky-400/35 bg-sky-400/14 text-sky-100"
+              : "border-sky-600/25 bg-sky-500/10 text-sky-800 dark:text-sky-200"
+          }`}
+        >
+          <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
+          <span className="truncate max-w-[270px]">
+            {peerName ? `${peerName} · ` : ""}
+            Connecting Direct…
+          </span>
+        </div>
+      );
+    }
+
     return (
       <div
         className={`inline-flex items-center gap-2 rounded-full px-3 py-1.5 text-xs font-medium border ${

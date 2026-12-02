@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { del, list, put } from "@vercel/blob";
 import { NextRequest, NextResponse } from "next/server";
-import { notifyRoomWaiters, sharedMemRooms } from "@/lib/signalBus";
+import { notifyRoomInboxUpdated } from "@/lib/signalStore";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
@@ -36,18 +36,6 @@ function normalizeCode(raw: string): string {
     .toUpperCase()
     .replace(/[^A-Z0-9]/g, "")
     .slice(0, 8);
-}
-
-function wakeActiveRoomPeer(roomCode: string, pairId: string): void {
-  const code = normalizeCode(roomCode);
-  if (!code) return;
-  const room = sharedMemRooms.get(code);
-  if (room) {
-    for (const peer of Object.values(room.peers)) {
-      peer.queue.push({ type: "inbox-updated", pairId });
-    }
-  }
-  notifyRoomWaiters(code);
 }
 
 export async function POST(request: NextRequest) {
@@ -99,7 +87,7 @@ export async function POST(request: NextRequest) {
     await writeFile(filePath, JSON.stringify(cleanEnvelope), "utf8");
   }
 
-  wakeActiveRoomPeer(cleanEnvelope.roomCode, cleanEnvelope.pairId);
+  await notifyRoomInboxUpdated(cleanEnvelope.roomCode, cleanEnvelope.pairId);
 
   return NextResponse.json({
     ok: true,

@@ -1,4 +1,4 @@
-const CACHE_NAME = "dropbridge-shell-v2";
+const CACHE_NAME = "dropbridge-shell-v3";
 const SHELL_ASSETS = [
   "/",
   "/bridge",
@@ -29,7 +29,9 @@ self.addEventListener("fetch", (event) => {
   if (event.request.method !== "GET") return;
   const url = new URL(event.request.url);
   if (url.origin !== self.location.origin) return;
+  // Never intercept API routes or Next.js App Router RSC flight requests
   if (url.pathname.startsWith("/api/")) return;
+  if (url.searchParams.has("_rsc") || event.request.headers.get("RSC") === "1") return;
 
   event.respondWith(
     fetch(event.request)

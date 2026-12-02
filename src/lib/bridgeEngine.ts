@@ -34,6 +34,9 @@ const READ_WINDOW_SIZE = 2 * 1024 * 1024; // 2MB windowed reader to saturate Wi-
 const BUFFER_HIGH_WATER = 4 * 1024 * 1024; // 4MB
 const BUFFER_LOW_WATER = 1024 * 1024; // 1MB
 const WEBRTC_FALLBACK_TIMEOUT_MS = 10_000;
+const ICE_DISCONNECT_GRACE_MS = 4500;
+const DC_HEARTBEAT_INTERVAL_MS = 2500;
+const DC_STALE_TIMEOUT_MS = 9500;
 
 type Listener = (snapshot: BridgeSnapshot) => void;
 
@@ -175,7 +178,6 @@ export class DropBridgeEngine {
   private signalingMode: "ws" | "http" = "ws";
   private httpPeerId = `p_${Math.random().toString(36).slice(2, 10)}`;
   private httpPollTimer: ReturnType<typeof setTimeout> | null = null;
-  private pollAbortController: AbortController | null = null;
   private httpSendChain: Promise<void> = Promise.resolve();
   private wsFailCount = 0;
   private lastReannounceAt = 0;
@@ -184,7 +186,19 @@ export class DropBridgeEngine {
   private activeBond: TrustedDevice | null = null;
   private pendingPairSecret: string | null = null;
   private canonicalSecretOwner = false;
-  private isRtcInitiator = false;
+  private isRoomCreator = false;
+
+  // Perfect Negotiation & anti-fluctuation state
+  private remoteSignalPeerId: string | null = null;
+  private pcCreatedAt = 0;
+  private isPolitePeer = true;
+  private makingOffer = false;
+  private ignoreOffer = false;
+  private lastDcRxAt = 0;
+  private dcHeartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  private iceDisconnectedTimer: ReturnType<typeof setTimeout> | null = null;
+  private peerLeftVerifyTimer: ReturnType<typeof setTimeout> | null = null;
+  private hiddenAt = 0;
 
   private pendingIceCandidates: RTCIceCandidateInit[] = [];
   private outgoingIceBatch: RTCIceCandidateInit[] = [];
@@ -221,6 +235,8 @@ export class DropBridgeEngine {
     errorMessage: null,
     wakeLockActive: false,
     signalingConnected: false,
+    hasBond: false,
+    pairSecret: "",
   };
 
   public subscribe(listener: Listener): () => void {
@@ -245,11 +261,11 @@ export class DropBridgeEngine {
   }
 
   private emit(partial?: Partial<BridgeSnapshot>): void {
-    if (partial) {
-      this.state = { ...this.state, ...partial };
-    } else {
-      this.state = { ...this.state };
-    }
+    const next: BridgeSnapshot = partial ? { ...this.state, ...partial } : { ...this.state };
+    next.hasBond = partial?.hasBond ?? Boolean(this.activeBond);
+    next.pairSecret = partial?.pairSecret ?? this.getHostPairSecret();
+    this.state = next;
+
     for (const listener of this.listeners) {
       listener(this.state);
     }
@@ -270,6 +286,7 @@ export class DropBridgeEngine {
       this.pendingPairSecret = urlPairSecret || matchedBond?.pairSecret || null;
       this.activeBond = matchedBond;
       this.canonicalSecretOwner = Boolean(urlPairSecret);
+      this.isRoomCreator = false;
       this.pendingIntent = { action: "join", code: cleanJoin };
       this.emit({
         localDevice,
@@ -284,6 +301,7 @@ export class DropBridgeEngine {
     } else if (existingBond) {
       this.activeBond = existingBond;
       this.canonicalSecretOwner = existingBond.roomCode === this.hostIdentity.roomCode;
+      this.isRoomCreator = true;
       this.pendingIntent = { action: "create", code: existingBond.roomCode };
       this.emit({
         localDevice,
@@ -302,6 +320,7 @@ export class DropBridgeEngine {
       void this.syncOfflineInbox();
     } else {
       this.canonicalSecretOwner = true;
+      this.isRoomCreator = true;
       this.pendingIntent = { action: "create", code: this.hostIdentity.roomCode };
       this.emit({
         localDevice,
@@ -325,8 +344,6 @@ export class DropBridgeEngine {
   public destroy(): void {
     this.destroyed = true;
     this.clearTimers();
-    this.pollAbortController?.abort();
-    this.pollAbortController = null;
     if (this.lifecycleCleanup) {
       this.lifecycleCleanup();
       this.lifecycleCleanup = null;
@@ -371,10 +388,11 @@ export class DropBridgeEngine {
   }
 
   public createNewRoom(preferredCode?: string): void {
-    this.pollAbortController?.abort();
     this.closePeerConnection();
+    this.remoteSignalPeerId = null;
     this.useRelayFallback = false;
     this.trustedReconnectTargetCode = null;
+    this.isRoomCreator = true;
 
     if (!preferredCode) {
       this.hostIdentity = rotatePermanentHostIdentity();
@@ -414,9 +432,10 @@ export class DropBridgeEngine {
       this.emit({ errorMessage: "Enter the pairing code shown on your other device." });
       return;
     }
-    this.pollAbortController?.abort();
     this.closePeerConnection();
+    this.remoteSignalPeerId = null;
     this.useRelayFallback = false;
+    this.isRoomCreator = false;
     this.pendingIntent = { action: "join", code: clean };
     this.emit({
       roomCode: clean,
@@ -450,13 +469,11 @@ export class DropBridgeEngine {
     this.joinRoom(clean);
   }
 
-  /**
-   * Explicit permanent Unpair: clears bonded devices, notifies peer, rotates host secret & code.
-   */
   public disconnectBridge(): void {
     clearAllTrustedDevices();
     this.activeBond = null;
     this.pendingPairSecret = null;
+    this.remoteSignalPeerId = null;
     this.sendSignal({ type: "leave-room" });
     this.closePeerConnection();
     this.useRelayFallback = false;
@@ -590,6 +607,40 @@ export class DropBridgeEngine {
       clearTimeout(this.inboxPollTimer);
       this.inboxPollTimer = null;
     }
+    if (this.dcHeartbeatTimer) {
+      clearInterval(this.dcHeartbeatTimer);
+      this.dcHeartbeatTimer = null;
+    }
+    if (this.iceDisconnectedTimer) {
+      clearTimeout(this.iceDisconnectedTimer);
+      this.iceDisconnectedTimer = null;
+    }
+    if (this.peerLeftVerifyTimer) {
+      clearTimeout(this.peerLeftVerifyTimer);
+      this.peerLeftVerifyTimer = null;
+    }
+  }
+
+  private isDataChannelHealthy(): boolean {
+    return Boolean(
+      this.dc &&
+        this.dc.readyState === "open" &&
+        Date.now() - this.lastDcRxAt < DC_STALE_TIMEOUT_MS
+    );
+  }
+
+  private isActivelyHandshaking(): boolean {
+    if (this.state.connectionState === "handshaking" || this.state.connectionState === "joining") {
+      return true;
+    }
+    if (
+      this.pc &&
+      this.state.transportMode !== "standby-inbox" &&
+      (this.pc.iceConnectionState === "checking" || this.pc.iceConnectionState === "new")
+    ) {
+      return true;
+    }
+    return false;
   }
 
   private installLifecycleListeners(): void {
@@ -600,31 +651,41 @@ export class DropBridgeEngine {
 
     const wakeBridge = () => {
       if (this.destroyed) return;
-      this.pollAbortController?.abort();
       if (this.activeBond) {
         void this.syncOfflineInbox();
       }
+      if (this.isDataChannelHealthy()) {
+        // Healthy direct P2P link stays untouched; send a quiet keepalive ping
+        this.sendControl({ type: "dc-ping", ts: Date.now() });
+        return;
+      }
       if (
         this.signalingMode === "http" &&
-        this.pc &&
-        (this.pc.iceConnectionState === "failed" || this.pc.iceConnectionState === "disconnected") &&
-        this.state.roomCode
+        this.state.roomCode &&
+        (!this.pc || this.pc.iceConnectionState === "failed" || this.pc.iceConnectionState === "closed")
       ) {
         this.pendingIntent = { action: "create", code: this.state.roomCode };
         void this.startHttpSignaling();
-      } else if (this.signalingMode === "http" && this.state.roomCode) {
-        this.scheduleHttpPoll(10);
       }
     };
 
     const onVisibilityChange = () => {
+      if (document.visibilityState === "hidden") {
+        this.hiddenAt = Date.now();
+        return;
+      }
       if (document.visibilityState === "visible") {
-        wakeBridge();
+        const awayMs = this.hiddenAt > 0 ? Date.now() - this.hiddenAt : 0;
+        this.hiddenAt = 0;
+        if (awayMs >= 3000) {
+          wakeBridge();
+        }
       }
     };
 
-    const onPageHide = () => {
+    const onPageHide = (ev: PageTransitionEvent) => {
       if (
+        !ev.persisted &&
         this.signalingMode === "http" &&
         this.state.roomCode &&
         typeof navigator !== "undefined" &&
@@ -645,13 +706,11 @@ export class DropBridgeEngine {
     };
 
     document.addEventListener("visibilitychange", onVisibilityChange);
-    window.addEventListener("focus", wakeBridge);
     window.addEventListener("online", wakeBridge);
     window.addEventListener("pagehide", onPageHide);
 
     this.lifecycleCleanup = () => {
       document.removeEventListener("visibilitychange", onVisibilityChange);
-      window.removeEventListener("focus", wakeBridge);
       window.removeEventListener("online", wakeBridge);
       window.removeEventListener("pagehide", onPageHide);
     };
@@ -669,7 +728,29 @@ export class DropBridgeEngine {
     }, 25_000);
   }
 
-  // ---------------- HTTP SIGNALING (Long-Poll Serverless) ----------------
+  // ---------------- HTTP SIGNALING (Stateless fra1 Atomic Store) ----------------
+
+  private async silentReannounceHttpPeer(): Promise<void> {
+    if (this.destroyed || !this.state.roomCode) return;
+    if (Date.now() - this.lastReannounceAt < 1500) return;
+    this.lastReannounceAt = Date.now();
+
+    try {
+      await fetch("/api/signal", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "reannounce-peer",
+          room: this.state.roomCode,
+          peerId: this.httpPeerId,
+          device: this.state.localDevice,
+          silent: this.isDataChannelHealthy(),
+        }),
+      });
+    } catch {
+      // ignore transient keepalive error
+    }
+  }
 
   private enqueueHttpPost(body: Record<string, unknown>): Promise<void> {
     const task = this.httpSendChain.then(async () => {
@@ -685,9 +766,13 @@ export class DropBridgeEngine {
           reannounce?: boolean;
           messages?: Record<string, unknown>[];
         };
-        if (data.reannounce && Date.now() - this.lastReannounceAt > 1500) {
-          this.lastReannounceAt = Date.now();
-          void this.startHttpSignaling();
+        if (data.reannounce) {
+          if (this.isDataChannelHealthy()) {
+            void this.silentReannounceHttpPeer();
+          } else if (Date.now() - this.lastReannounceAt > 1500) {
+            this.lastReannounceAt = Date.now();
+            void this.startHttpSignaling();
+          }
           return;
         }
         if (Array.isArray(data.messages)) {
@@ -709,7 +794,6 @@ export class DropBridgeEngine {
       clearTimeout(this.httpPollTimer);
       this.httpPollTimer = null;
     }
-    this.pollAbortController?.abort();
 
     try {
       const action = this.pendingIntent?.action === "join" ? "join-room" : "create-room";
@@ -746,7 +830,7 @@ export class DropBridgeEngine {
         }
       }
 
-      this.scheduleHttpPoll(25);
+      this.scheduleHttpPoll();
     } catch {
       if (this.destroyed) return;
       this.emit({
@@ -757,27 +841,36 @@ export class DropBridgeEngine {
     }
   }
 
+  private getPollDelayMs(): number {
+    if (this.dc && this.dc.readyState === "open") {
+      return 12_000; // Direct P2P open — quiet background presence keepalive only
+    }
+    if (this.useRelayFallback) {
+      return 280;
+    }
+    if (this.state.connectionState === "handshaking" || this.state.connectionState === "joining") {
+      return 320;
+    }
+    return 900;
+  }
+
   private scheduleHttpPoll(overrideDelayMs?: number): void {
     if (this.destroyed || this.signalingMode !== "http") return;
     if (this.httpPollTimer) clearTimeout(this.httpPollTimer);
 
-    const delayMs = typeof overrideDelayMs === "number" ? overrideDelayMs : 35;
+    const delayMs = typeof overrideDelayMs === "number" ? overrideDelayMs : this.getPollDelayMs();
 
     this.httpPollTimer = setTimeout(async () => {
       if (this.destroyed || this.signalingMode !== "http") return;
       if (!this.state.roomCode) {
-        this.scheduleHttpPoll(300);
+        this.scheduleHttpPoll(500);
         return;
       }
 
-      const controller = new AbortController();
-      this.pollAbortController = controller;
-      let nextDelay = 35;
-
       try {
         const res = await fetch(
-          `/api/signal?room=${encodeURIComponent(this.state.roomCode)}&peerId=${encodeURIComponent(this.httpPeerId)}&wait=1`,
-          { cache: "no-store", signal: controller.signal }
+          `/api/signal?room=${encodeURIComponent(this.state.roomCode)}&peerId=${encodeURIComponent(this.httpPeerId)}`,
+          { cache: "no-store" }
         );
         if (res.ok) {
           const data = (await res.json()) as {
@@ -787,11 +880,15 @@ export class DropBridgeEngine {
           if (!this.state.signalingConnected) {
             this.emit({ signalingConnected: true, errorMessage: null });
           }
-          if (data.reannounce && Date.now() - this.lastReannounceAt > 1500) {
-            this.lastReannounceAt = Date.now();
-            this.pendingIntent = { action: "create", code: this.state.roomCode };
-            void this.startHttpSignaling();
-            return;
+          if (data.reannounce) {
+            if (this.isDataChannelHealthy()) {
+              void this.silentReannounceHttpPeer();
+            } else if (Date.now() - this.lastReannounceAt > 1500) {
+              this.lastReannounceAt = Date.now();
+              this.pendingIntent = { action: "create", code: this.state.roomCode };
+              void this.startHttpSignaling();
+              return;
+            }
           }
           if (Array.isArray(data.messages)) {
             for (const msg of data.messages) {
@@ -799,17 +896,11 @@ export class DropBridgeEngine {
             }
           }
         }
-      } catch (err) {
-        if ((err as Error)?.name !== "AbortError") {
-          nextDelay = 1200;
-        }
-      } finally {
-        if (this.pollAbortController === controller) {
-          this.pollAbortController = null;
-        }
+      } catch {
+        // transient network error; retry on next tick
       }
 
-      this.scheduleHttpPoll(nextDelay);
+      this.scheduleHttpPoll();
     }, delayMs);
   }
 
@@ -874,7 +965,7 @@ export class DropBridgeEngine {
         if (this.destroyed || this.signalingMode === "http") return;
         this.emit({ signalingConnected: false });
 
-        if (!this.dc || this.dc.readyState !== "open") {
+        if (!this.isDataChannelHealthy()) {
           if (this.activeBond) {
             this.emitStandbyConnected();
           } else {
@@ -893,7 +984,7 @@ export class DropBridgeEngine {
 
         this.reconnectTimer = setTimeout(() => {
           this.connectWebSocketSignaling();
-        }, 1800);
+        }, 1200);
       };
 
       ws.onerror = () => {
@@ -960,6 +1051,19 @@ export class DropBridgeEngine {
     return saved;
   }
 
+  private computeRoleAgainstPeer(remoteDevice: DeviceInfo | null, remotePeerId: string): {
+    isPolite: boolean;
+    shouldInitiate: boolean;
+  } {
+    const myKey = `${this.state.localDevice.id}:${this.httpPeerId}`;
+    const theirKey = `${remoteDevice?.id || ""}:${remotePeerId || ""}`;
+    const isPolite = myKey.localeCompare(theirKey) < 0;
+    return {
+      isPolite,
+      shouldInitiate: !isPolite,
+    };
+  }
+
   private async handleSignalingMessage(msg: Record<string, unknown>): Promise<void> {
     switch (msg.type) {
       case "room-created": {
@@ -967,7 +1071,7 @@ export class DropBridgeEngine {
         const displayCode = String(msg.displayCode || splitDisplayCode(code).full);
         this.pendingIntent = { action: "create", code };
 
-        const isLive = Boolean(this.dc && this.dc.readyState === "open") || this.useRelayFallback;
+        const isLive = this.isDataChannelHealthy() || this.useRelayFallback;
         const nextConnectionState = isLive || this.activeBond ? "connected" : "waiting";
         const nextTransport = isLive
           ? this.state.transportMode
@@ -988,54 +1092,99 @@ export class DropBridgeEngine {
       case "room-joined": {
         const code = String(msg.code || "");
         const displayCode = String(msg.displayCode || splitDisplayCode(code).full);
-        const peer = msg.peer as { device?: DeviceInfo } | null;
+        const peer = msg.peer as { peerId?: string; device?: DeviceInfo } | null;
         this.trustedReconnectTargetCode = null;
         this.pendingIntent = { action: "join", code };
+
+        const remotePeerId = String(peer?.peerId || "");
+        this.remoteSignalPeerId = remotePeerId || null;
+
+        if (peer?.device) {
+          this.applyBondRecord(peer.device, code);
+        }
+
+        const role = this.computeRoleAgainstPeer(peer?.device || null, remotePeerId);
+        this.isPolitePeer = role.isPolite;
+
         this.emit({
           roomCode: code,
           displayCode,
-          remotePeer: peer?.device || null,
+          remotePeer: peer?.device || this.state.remotePeer || null,
           connectionState: "handshaking",
           transportMode: "connecting",
           errorMessage: null,
         });
-        if (peer?.device) {
-          this.applyBondRecord(peer.device, code);
-        }
-        this.setupWebRTC(false);
+
+        this.setupWebRTC(role.shouldInitiate);
+        this.scheduleHttpPoll(280);
         break;
       }
 
       case "peer-joined": {
+        const incomingPeerId = String(msg.peerId || "");
         const device = msg.device as DeviceInfo;
-        const role = (msg.role as "initiator" | "responder") || "initiator";
+
+        if (this.peerLeftVerifyTimer) {
+          clearTimeout(this.peerLeftVerifyTimer);
+          this.peerLeftVerifyTimer = null;
+        }
+
+        // Ignore duplicate peer-joined notifications when our direct P2P channel to that peer is healthy
+        if (this.isDataChannelHealthy() && incomingPeerId && incomingPeerId === this.remoteSignalPeerId) {
+          return;
+        }
+        // Ignore rapid back-to-back peer-joined notifications within 1.8s for an in-flight handshake
+        if (
+          incomingPeerId &&
+          incomingPeerId === this.remoteSignalPeerId &&
+          this.pc &&
+          this.pc.signalingState !== "closed" &&
+          Date.now() - this.pcCreatedAt < 1800
+        ) {
+          return;
+        }
+
         this.trustedReconnectTargetCode = null;
+        this.remoteSignalPeerId = incomingPeerId || null;
+        if (device && this.state.roomCode) {
+          this.applyBondRecord(device, this.state.roomCode);
+        }
+
+        const role = this.computeRoleAgainstPeer(device, incomingPeerId);
+        this.isPolitePeer = role.isPolite;
+
         this.emit({
           remotePeer: device,
           connectionState: "handshaking",
           transportMode: "connecting",
           errorMessage: null,
         });
-        if (device && this.state.roomCode) {
-          this.applyBondRecord(device, this.state.roomCode);
-        }
-        this.setupWebRTC(role === "initiator");
+
+        this.setupWebRTC(role.shouldInitiate);
+        this.scheduleHttpPoll(280);
         break;
       }
 
       case "peer-left": {
-        this.closePeerConnection();
-        this.useRelayFallback = false;
-        this.releaseWakeLock();
-        if (this.activeBond) {
-          this.emitStandbyConnected();
-        } else {
-          this.emit({
-            remotePeer: null,
-            transportMode: "disconnected",
-            connectionState: "waiting",
-          });
+        const leftPeerId = String(msg.peerId || "");
+        if (leftPeerId && this.remoteSignalPeerId && leftPeerId !== this.remoteSignalPeerId) {
+          return;
         }
+
+        // Never drop a healthy live DataChannel blindly — ping first to verify peer actually left
+        if (this.isDataChannelHealthy()) {
+          const pingSentAt = Date.now();
+          this.sendControl({ type: "dc-ping", ts: pingSentAt });
+          if (this.peerLeftVerifyTimer) clearTimeout(this.peerLeftVerifyTimer);
+          this.peerLeftVerifyTimer = setTimeout(() => {
+            if (!this.destroyed && this.lastDcRxAt < pingSentAt) {
+              this.handleConfirmedPeerLeft();
+            }
+          }, 1500);
+          return;
+        }
+
+        this.handleConfirmedPeerLeft();
         break;
       }
 
@@ -1047,18 +1196,25 @@ export class DropBridgeEngine {
       }
 
       case "signal": {
+        const fromPeerId = String(msg.from || "");
         const payload = msg.payload as {
           sdp?: RTCSessionDescriptionInit;
           candidate?: RTCIceCandidateInit;
           candidates?: RTCIceCandidateInit[];
+          fromPeerId?: string;
         };
+        const effectiveSender = payload?.fromPeerId || fromPeerId;
+        if (this.remoteSignalPeerId && effectiveSender && effectiveSender !== this.remoteSignalPeerId) {
+          // Ignore stale signal frames from superseded browser sessions
+          return;
+        }
         await this.handleRtcSignal(payload);
         break;
       }
 
       case "relay-json": {
         const payload = msg.payload as Record<string, unknown>;
-        if (!this.useRelayFallback && (!this.dc || this.dc.readyState !== "open")) {
+        if (!this.useRelayFallback && !this.isDataChannelHealthy()) {
           this.activateRelayFallback();
         }
         this.handleControlMessage(payload);
@@ -1068,7 +1224,7 @@ export class DropBridgeEngine {
       case "relay-bin": {
         const b64 = String(msg.payload || "");
         if (!b64) return;
-        if (!this.useRelayFallback && (!this.dc || this.dc.readyState !== "open")) {
+        if (!this.useRelayFallback && !this.isDataChannelHealthy()) {
           this.activateRelayFallback();
         }
         this.handleBinaryFrame(base64ToArrayBuffer(b64));
@@ -1098,6 +1254,22 @@ export class DropBridgeEngine {
         }
         break;
       }
+    }
+  }
+
+  private handleConfirmedPeerLeft(): void {
+    this.remoteSignalPeerId = null;
+    this.closePeerConnection();
+    this.useRelayFallback = false;
+    this.releaseWakeLock();
+    if (this.activeBond) {
+      this.emitStandbyConnected();
+    } else {
+      this.emit({
+        remotePeer: null,
+        transportMode: "disconnected",
+        connectionState: "waiting",
+      });
     }
   }
 
@@ -1146,15 +1318,17 @@ export class DropBridgeEngine {
     const batch = this.outgoingIceBatch.splice(0, this.outgoingIceBatch.length);
     this.sendSignal({
       type: "signal",
-      payload: { candidates: batch },
+      payload: { candidates: batch, fromPeerId: this.httpPeerId },
     });
   }
 
   private setupWebRTC(isInitiator: boolean): void {
     this.closePeerConnection();
     this.useRelayFallback = false;
-    this.isRtcInitiator = isInitiator;
     this.sdpSentForCurrentPc = false;
+    this.ignoreOffer = false;
+    this.makingOffer = false;
+    this.pcCreatedAt = Date.now();
 
     const pc = new RTCPeerConnection({ iceServers: getIceServers() });
     this.pc = pc;
@@ -1166,14 +1340,13 @@ export class DropBridgeEngine {
     }, WEBRTC_FALLBACK_TIMEOUT_MS);
 
     pc.onicecandidate = (event) => {
-      if (!event.candidate) return;
+      if (!event.candidate || this.pc !== pc) return;
       if (this.signalingMode === "ws") {
         this.sendSignal({
           type: "signal",
-          payload: { candidate: event.candidate.toJSON() },
+          payload: { candidate: event.candidate.toJSON(), fromPeerId: this.httpPeerId },
         });
       } else if (this.sdpSentForCurrentPc) {
-        // Batch any late trickle-ICE candidates in HTTP mode to speed cross-carrier NAT punch
         this.outgoingIceBatch.push(event.candidate.toJSON());
         if (!this.iceBatchTimer) {
           this.iceBatchTimer = setTimeout(() => this.flushHttpIceBatch(), 80);
@@ -1182,11 +1355,35 @@ export class DropBridgeEngine {
     };
 
     pc.oniceconnectionstatechange = () => {
-      if (!this.pc) return;
-      const iceState = this.pc.iceConnectionState;
+      if (this.pc !== pc) return;
+      const iceState = pc.iceConnectionState;
+
       if (iceState === "connected" || iceState === "completed") {
+        if (this.iceDisconnectedTimer) {
+          clearTimeout(this.iceDisconnectedTimer);
+          this.iceDisconnectedTimer = null;
+        }
         this.detectTransportTier();
+      } else if (iceState === "disconnected") {
+        // Give transient Wi-Fi roaming 4.5s grace before downgrading or renegotiating
+        if (this.dc?.readyState === "open") {
+          this.sendControl({ type: "dc-ping", ts: Date.now() });
+        }
+        if (!this.iceDisconnectedTimer) {
+          this.iceDisconnectedTimer = setTimeout(() => {
+            this.iceDisconnectedTimer = null;
+            if (!this.destroyed && this.pc === pc && pc.iceConnectionState === "disconnected") {
+              if (!this.isDataChannelHealthy()) {
+                this.activateRelayFallback();
+              }
+            }
+          }, ICE_DISCONNECT_GRACE_MS);
+        }
       } else if (iceState === "failed") {
+        if (this.iceDisconnectedTimer) {
+          clearTimeout(this.iceDisconnectedTimer);
+          this.iceDisconnectedTimer = null;
+        }
         this.activateRelayFallback();
       }
     };
@@ -1194,9 +1391,14 @@ export class DropBridgeEngine {
     if (isInitiator) {
       const dc = pc.createDataChannel("dropbridge-stream", { ordered: true });
       this.attachDataChannel(dc);
+      this.makingOffer = true;
       pc.createOffer()
-        .then((offer) => pc.setLocalDescription(offer))
+        .then((offer) => {
+          if (this.pc !== pc) return;
+          return pc.setLocalDescription(offer);
+        })
         .then(async () => {
+          if (this.pc !== pc) return;
           if (this.signalingMode === "http") {
             await this.waitForIceGatheringComplete(pc, 250);
           }
@@ -1204,16 +1406,23 @@ export class DropBridgeEngine {
             this.sdpSentForCurrentPc = true;
             this.sendSignal({
               type: "signal",
-              payload: { sdp: pc.localDescription.toJSON() },
+              payload: { sdp: pc.localDescription.toJSON(), fromPeerId: this.httpPeerId },
             });
           }
         })
         .catch(() => {
-          this.activateRelayFallback();
+          if (this.pc === pc) {
+            this.activateRelayFallback();
+          }
+        })
+        .finally(() => {
+          this.makingOffer = false;
         });
     } else {
       pc.ondatachannel = (event) => {
-        this.attachDataChannel(event.channel);
+        if (this.pc === pc) {
+          this.attachDataChannel(event.channel);
+        }
       };
     }
   }
@@ -1243,6 +1452,20 @@ export class DropBridgeEngine {
 
     try {
       if (payload.sdp) {
+        const offerCollision =
+          payload.sdp.type === "offer" &&
+          (this.makingOffer || pc.signalingState !== "stable");
+
+        this.ignoreOffer = !this.isPolitePeer && offerCollision;
+        if (this.ignoreOffer) {
+          return;
+        }
+
+        if (offerCollision && this.isPolitePeer) {
+          // Polite peer rolls back local offer cleanly to resolve glare
+          await pc.setLocalDescription({ type: "rollback" } as RTCSessionDescriptionInit);
+        }
+
         await pc.setRemoteDescription(new RTCSessionDescription(payload.sdp));
         await this.flushPendingIceCandidates(pc);
 
@@ -1256,7 +1479,7 @@ export class DropBridgeEngine {
             this.sdpSentForCurrentPc = true;
             this.sendSignal({
               type: "signal",
-              payload: { sdp: pc.localDescription.toJSON() },
+              payload: { sdp: pc.localDescription.toJSON(), fromPeerId: this.httpPeerId },
             });
           }
         }
@@ -1267,21 +1490,26 @@ export class DropBridgeEngine {
       if (Array.isArray(payload.candidates)) incomingCands.push(...payload.candidates);
 
       for (const cand of incomingCands) {
+        if (this.ignoreOffer) continue;
         if (!pc.remoteDescription || !pc.remoteDescription.type) {
           this.pendingIceCandidates.push(cand);
         } else {
-          await pc.addIceCandidate(new RTCIceCandidate(cand));
+          try {
+            await pc.addIceCandidate(new RTCIceCandidate(cand));
+          } catch {
+            // ignore mismatched ICE candidate
+          }
         }
       }
     } catch {
-      // Ignore late ICE candidates; Tier 3 / Offline Mailbox guard reliability
+      // Ignore late signal errors; Perfect Negotiation / Relay guard reliability
     }
   }
 
   private sendBridgeHello(): void {
     const canSharePairSync =
       this.state.roomCode &&
-      (this.canonicalSecretOwner || this.isRtcInitiator || Boolean(this.activeBond?.pairSecret));
+      (this.canonicalSecretOwner || this.isRoomCreator || Boolean(this.activeBond?.pairSecret));
 
     this.sendControl({
       type: "bridge-hello",
@@ -1295,27 +1523,77 @@ export class DropBridgeEngine {
     });
   }
 
+  private startDcHeartbeat(dc: RTCDataChannel): void {
+    if (this.dcHeartbeatTimer) clearInterval(this.dcHeartbeatTimer);
+    this.dcHeartbeatTimer = setInterval(() => {
+      if (this.destroyed || this.dc !== dc || dc.readyState !== "open") {
+        if (this.dcHeartbeatTimer) {
+          clearInterval(this.dcHeartbeatTimer);
+          this.dcHeartbeatTimer = null;
+        }
+        return;
+      }
+
+      if (Date.now() - this.lastDcRxAt > DC_STALE_TIMEOUT_MS) {
+        // Real dead peer / sleep timeout after 3+ missed heartbeats
+        this.closePeerConnection();
+        if (this.activeBond) {
+          this.emitStandbyConnected();
+        } else {
+          this.emit({
+            transportMode: "disconnected",
+            connectionState: "reconnecting",
+          });
+        }
+        this.scheduleHttpPoll(200);
+        return;
+      }
+
+      try {
+        dc.send(JSON.stringify({ type: "dc-ping", ts: Date.now() }));
+      } catch {
+        // ignore send error on closing channel
+      }
+    }, DC_HEARTBEAT_INTERVAL_MS);
+  }
+
   private attachDataChannel(dc: RTCDataChannel): void {
     this.dc = dc;
     dc.binaryType = "arraybuffer";
     dc.bufferedAmountLowThreshold = BUFFER_LOW_WATER;
 
     dc.onopen = () => {
+      if (this.dc !== dc) return;
+      this.lastDcRxAt = Date.now();
+
       if (this.fallbackTimer) {
         clearTimeout(this.fallbackTimer);
         this.fallbackTimer = null;
       }
+      if (this.iceDisconnectedTimer) {
+        clearTimeout(this.iceDisconnectedTimer);
+        this.iceDisconnectedTimer = null;
+      }
+      if (this.peerLeftVerifyTimer) {
+        clearTimeout(this.peerLeftVerifyTimer);
+        this.peerLeftVerifyTimer = null;
+      }
+
       const wasLive =
         this.state.connectionState === "connected" && this.state.transportMode !== "standby-inbox";
       this.useRelayFallback = false;
+
       this.emit({
         connectionState: "connected",
         transportMode: "p2p-direct",
         errorMessage: null,
       });
+
+      this.startDcHeartbeat(dc);
       this.detectTransportTier();
       if (this.tierRecheckTimer) clearTimeout(this.tierRecheckTimer);
       this.tierRecheckTimer = setTimeout(() => this.detectTransportTier(), 600);
+      this.scheduleHttpPoll(12_000); // Quiet down HTTP polling now that P2P is locked!
 
       if (!wasLive) {
         soundEngine.playConnected();
@@ -1329,6 +1607,12 @@ export class DropBridgeEngine {
     };
 
     dc.onmessage = async (event) => {
+      this.lastDcRxAt = Date.now();
+      if (this.iceDisconnectedTimer) {
+        clearTimeout(this.iceDisconnectedTimer);
+        this.iceDisconnectedTimer = null;
+      }
+
       if (event.data instanceof ArrayBuffer) {
         this.handleBinaryFrame(event.data);
       } else if (event.data instanceof Blob) {
@@ -1344,6 +1628,11 @@ export class DropBridgeEngine {
     };
 
     dc.onclose = () => {
+      if (this.dc !== dc) return;
+      if (this.dcHeartbeatTimer) {
+        clearInterval(this.dcHeartbeatTimer);
+        this.dcHeartbeatTimer = null;
+      }
       if (!this.useRelayFallback) {
         if (this.activeBond) {
           this.emitStandbyConnected();
@@ -1353,13 +1642,14 @@ export class DropBridgeEngine {
             connectionState: "reconnecting",
           });
         }
+        this.scheduleHttpPoll(320);
       }
     };
   }
 
   private activateRelayFallback(): void {
     if (this.useRelayFallback) return;
-    if (this.dc && this.dc.readyState === "open") return;
+    if (this.isDataChannelHealthy()) return;
     if (this.signalingMode === "ws" && (!this.ws || this.ws.readyState !== WebSocket.OPEN)) return;
 
     this.useRelayFallback = true;
@@ -1372,6 +1662,7 @@ export class DropBridgeEngine {
     this.sendBridgeHello();
     this.requestPendingResumes();
     this.drainOutgoingQueue();
+    this.scheduleHttpPoll(280);
   }
 
   private async detectTransportTier(): Promise<void> {
@@ -1416,6 +1707,8 @@ export class DropBridgeEngine {
     this.pendingIceCandidates = [];
     this.outgoingIceBatch = [];
     this.sdpSentForCurrentPc = false;
+    this.ignoreOffer = false;
+    this.makingOffer = false;
     if (this.iceBatchTimer) {
       clearTimeout(this.iceBatchTimer);
       this.iceBatchTimer = null;
@@ -1428,21 +1721,31 @@ export class DropBridgeEngine {
       clearTimeout(this.tierRecheckTimer);
       this.tierRecheckTimer = null;
     }
+    if (this.dcHeartbeatTimer) {
+      clearInterval(this.dcHeartbeatTimer);
+      this.dcHeartbeatTimer = null;
+    }
+    if (this.iceDisconnectedTimer) {
+      clearTimeout(this.iceDisconnectedTimer);
+      this.iceDisconnectedTimer = null;
+    }
     if (this.dc) {
+      const oldDc = this.dc;
+      this.dc = null;
       try {
-        this.dc.close();
+        oldDc.close();
       } catch {
         // ignore
       }
-      this.dc = null;
     }
     if (this.pc) {
+      const oldPc = this.pc;
+      this.pc = null;
       try {
-        this.pc.close();
+        oldPc.close();
       } catch {
         // ignore
       }
-      this.pc = null;
     }
   }
 
@@ -1472,7 +1775,11 @@ export class DropBridgeEngine {
 
   private sendControl(payload: Record<string, unknown>): void {
     if (this.dc && this.dc.readyState === "open") {
-      this.dc.send(JSON.stringify(payload));
+      try {
+        this.dc.send(JSON.stringify(payload));
+      } catch {
+        // ignore closed channel mid-write
+      }
     } else if (this.useRelayFallback) {
       this.sendSignal({ type: "relay-json", payload });
     }
@@ -1782,6 +2089,16 @@ export class DropBridgeEngine {
 
   private handleControlMessage(msg: Record<string, unknown>): void {
     switch (msg.type) {
+      case "dc-ping": {
+        this.sendControl({ type: "dc-pong", ts: msg.ts });
+        break;
+      }
+
+      case "dc-pong": {
+        // lastDcRxAt already updated in dc.onmessage
+        break;
+      }
+
       case "bridge-hello": {
         const device = msg.device as DeviceInfo | undefined;
         const pairSync = msg.pairSync as { roomCode?: string; pairSecret?: string } | undefined;
@@ -1970,18 +2287,26 @@ export class DropBridgeEngine {
     if (this.isSendingLoopActive) return;
     if (!this.isTransportReady()) return;
 
+    // Hold file queue briefly while an active <4s WebRTC handshake is completing so it goes Direct LAN
+    if (!this.isLivePeerReady() && this.isActivelyHandshaking()) {
+      return;
+    }
+
     this.isSendingLoopActive = true;
     await this.acquireWakeLock();
 
     try {
       while (this.outgoingQueue.length > 0 && this.isTransportReady()) {
+        if (!this.isLivePeerReady() && this.isActivelyHandshaking()) {
+          break;
+        }
         const job = this.outgoingQueue.shift();
         if (!job || job.cancelled) continue;
         this.activeOutgoingJob = job;
 
         if (this.isLivePeerReady()) {
           await this.streamSingleFile(job);
-        } else if (this.activeBond) {
+        } else if (this.activeBond && this.state.transportMode === "standby-inbox") {
           await this.uploadEncryptedOfflineFile(job, this.activeBond);
         } else {
           this.outgoingQueue.unshift(job);
@@ -2017,7 +2342,7 @@ export class DropBridgeEngine {
       }
 
       if (!this.isLivePeerReady()) {
-        if (this.activeBond && job.offset === 0) {
+        if (this.activeBond && job.offset === 0 && this.state.transportMode === "standby-inbox") {
           await this.uploadEncryptedOfflineFile(job, this.activeBond);
           return;
         }

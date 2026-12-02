@@ -21,6 +21,7 @@
     "@fontsource/inter": "^5.2.5",
     "@fontsource/jetbrains-mono": "^5.2.5",
     "@fontsource/plus-jakarta-sans": "^5.2.5",
+    "@upstash/redis": "^1.41.1",
     "@vercel/blob": "^2.9.0",
     "fflate": "^0.8.2",
     "lucide-react": "^0.511.0",

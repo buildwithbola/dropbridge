@@ -103,20 +103,23 @@ export function DesktopSplitView({
   const [rightTab, setRightTab] = useState<"pair" | "feed" | "history">("pair");
 
   const isConnected = snapshot.connectionState === "connected";
-  const isLinking =
-    snapshot.connectionState === "handshaking" ||
-    snapshot.connectionState === "joining" ||
-    snapshot.connectionState === "reconnecting";
+  const isPairedWorkspace = isConnected || snapshot.hasBond;
+  const showBlockingLoader =
+    !snapshot.hasBond &&
+    snapshot.items.length === 0 &&
+    (snapshot.connectionState === "handshaking" ||
+      snapshot.connectionState === "joining" ||
+      snapshot.connectionState === "reconnecting");
 
-  // Automatically jump straight to Live Feed whenever a device connects!
+  // Jump to Live Feed once paired, and NEVER kick paired users back to Pair during background renegotiation!
   useEffect(() => {
-    if (isConnected) {
-      setRightTab("feed");
-    } else if (rightTab === "feed") {
+    if (isPairedWorkspace && snapshot.connectionState === "connected") {
+      setRightTab((prev) => (prev === "history" ? prev : "feed"));
+    } else if (!isPairedWorkspace && rightTab === "feed") {
       setRightTab("pair");
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isConnected]);
+  }, [isPairedWorkspace, snapshot.connectionState]);
 
   const activeTransfers = snapshot.items.filter(
     (item): item is FileTransferItem =>
@@ -154,6 +157,7 @@ export function DesktopSplitView({
             connectionState={snapshot.connectionState}
             transportMode={snapshot.transportMode}
             peerName={snapshot.remotePeer?.name}
+            hasBond={snapshot.hasBond}
             onDarkSurface
           />
         </header>
@@ -161,14 +165,14 @@ export function DesktopSplitView({
         {/* Center circular Drop Zone */}
         <div className="my-8 flex flex-col items-center justify-center">
           <DropZoneRing
-            isConnected={isConnected}
+            isConnected={isPairedWorkspace}
             isDragging={isDragging}
             activeProgress={activeTransfer ? activeTransfer.progress : null}
             activeSpeedBps={activeTransfer ? activeTransfer.speedBps : 0}
             activeFileName={activeTransfer ? activeTransfer.name : null}
             onFilesSelected={(files) => {
               onFilesSelected(files);
-              if (isConnected) setRightTab("feed");
+              if (isPairedWorkspace) setRightTab("feed");
             }}
           />
         </div>
@@ -186,9 +190,9 @@ export function DesktopSplitView({
               type="text"
               value={clipInput}
               onChange={(e) => setClipInput(e.target.value)}
-              disabled={!isConnected}
+              disabled={!isPairedWorkspace}
               placeholder={
-                isConnected
+                isPairedWorkspace
                   ? `Paste a link, OTP, or note to send to ${snapshot.remotePeer?.name || "phone"}…`
                   : "Pair your phone to beam links & notes instantly…"
               }
@@ -196,7 +200,7 @@ export function DesktopSplitView({
             />
             <button
               type="submit"
-              disabled={!isConnected || !clipInput.trim()}
+              disabled={!isPairedWorkspace || !clipInput.trim()}
               className="db-btn-coral inline-flex h-9 items-center gap-1.5 rounded-xl px-4 text-xs font-semibold cursor-pointer shrink-0"
             >
               <span>Beam</span>
@@ -226,12 +230,12 @@ export function DesktopSplitView({
       >
         <div
           className={`flex h-12 w-12 items-center justify-center rounded-full border-4 border-[var(--db-surface)] shadow-lg transition-all duration-300 ${
-            isConnected
+            isPairedWorkspace
               ? "bg-[#FF5A36] text-white scale-105"
               : "bg-[#10375C] text-white"
           }`}
         >
-          {isConnected ? (
+          {isPairedWorkspace ? (
             <Link2 className="h-5 w-5" />
           ) : (
             <span className="font-display text-xs font-bold tracking-tight">or</span>
@@ -246,14 +250,14 @@ export function DesktopSplitView({
           <div className="flex items-center justify-between gap-3">
             <div className="min-w-0">
               <h1 className="truncate font-display text-lg font-bold tracking-tight text-[var(--db-ink)]">
-                {isConnected
+                {isPairedWorkspace
                   ? snapshot.transportMode === "standby-inbox"
                     ? `Paired with ${snapshot.remotePeer?.name || "Mobile Device"}`
                     : `Bridged with ${snapshot.remotePeer?.name || "Mobile Device"}`
                   : "Pair your phone in 3 seconds"}
               </h1>
               <p className="text-xs text-[var(--db-muted)]">
-                {isConnected
+                {isPairedWorkspace
                   ? snapshot.transportMode === "standby-inbox"
                     ? "Permanently paired — drop files or links anytime; they land automatically when online."
                     : "Drag files, press Ctrl+V, or send links from either device."
@@ -273,12 +277,12 @@ export function DesktopSplitView({
                   <span>Install App</span>
                 </button>
               )}
-              {isConnected && (
+              {isPairedWorkspace && (
                 <button
                   type="button"
                   onClick={onDisconnect}
                   className="inline-flex h-10 items-center gap-1.5 rounded-xl border border-[var(--db-border)] bg-[var(--db-card)] px-3 text-xs font-semibold text-[#E03E26] hover:border-[#FF5A36] transition-colors cursor-pointer"
-                  title="Disconnect current bridge"
+                  title="Disconnect and unpair devices"
                 >
                   <LogOut className="h-3.5 w-3.5" />
                   <span>Unlink</span>
@@ -299,7 +303,7 @@ export function DesktopSplitView({
 
           {/* Persistent Desktop Tab Switcher: Feed / History / Pair */}
           <div className="inline-flex rounded-2xl border border-[var(--db-border)] bg-[var(--db-card)] p-1 shadow-2xs">
-            {isConnected && (
+            {isPairedWorkspace && (
               <button
                 type="button"
                 onClick={() => setRightTab("feed")}
@@ -323,7 +327,7 @@ export function DesktopSplitView({
               }`}
             >
               <QrCode className="h-3.5 w-3.5" />
-              <span>{isConnected ? "Code & QR" : "Pair Device"}</span>
+              <span>{isPairedWorkspace ? "Code & QR" : "Pair Device"}</span>
             </button>
             <button
               type="button"
@@ -341,7 +345,7 @@ export function DesktopSplitView({
         </div>
 
         {/* MAIN STAGE */}
-        {isLinking ? (
+        {showBlockingLoader ? (
           <div className="my-auto py-8 max-w-md mx-auto w-full">
             <BridgePulseLoader
               label={
@@ -360,7 +364,7 @@ export function DesktopSplitView({
               onClearAll={onClearHistory}
             />
           </div>
-        ) : rightTab === "pair" || !isConnected ? (
+        ) : rightTab === "pair" || !isPairedWorkspace ? (
           <div className="my-auto py-4 space-y-5 max-w-lg mx-auto w-full">
             <QrCodeCard joinUrl={joinUrl} lanIp={lanIp} isLocalhost={isLocalhost} />
 
