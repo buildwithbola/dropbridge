@@ -38,11 +38,13 @@ const HIGHLIGHTS = [
 export function HomePageClient() {
   const {
     isStandalone,
+    canNativePrompt,
     platform,
     showGuideModal,
-    setShowGuideModal,
-    triggerInstall,
-  } = usePwaInstall();
+    openInstallModal,
+    dismissInstallModal,
+    triggerNativeInstall,
+  } = usePwaInstall({ autoPromptDelayMs: 900 });
 
   return (
     <div className="min-h-dvh w-full bg-[var(--db-surface)] text-[var(--db-ink)] flex flex-col">
@@ -63,7 +65,7 @@ export function HomePageClient() {
             {!isStandalone && (
               <button
                 type="button"
-                onClick={triggerInstall}
+                onClick={openInstallModal}
                 className="hidden sm:inline-flex h-9 items-center gap-1.5 rounded-xl border border-[var(--db-border-strong)] bg-[var(--db-card)] px-3 text-xs font-semibold text-[var(--db-ink)] hover:border-[#FF5A36] transition-colors cursor-pointer"
               >
                 <Download className="h-3.5 w-3.5 text-[#FF5A36]" />
@@ -113,7 +115,7 @@ export function HomePageClient() {
             {!isStandalone && (
               <button
                 type="button"
-                onClick={triggerInstall}
+                onClick={openInstallModal}
                 className="inline-flex h-11 items-center gap-2 rounded-xl border border-[var(--db-border-strong)] bg-[var(--db-card)] px-5 text-sm font-semibold text-[var(--db-ink)] hover:border-[#FF5A36] transition-colors cursor-pointer"
               >
                 <Download className="h-4 w-4 text-[#FF5A36]" />
@@ -237,7 +239,9 @@ export function HomePageClient() {
       <PwaInstallModal
         open={showGuideModal}
         platform={platform}
-        onClose={() => setShowGuideModal(false)}
+        canNativePrompt={canNativePrompt}
+        onNativeInstall={triggerNativeInstall}
+        onClose={dismissInstallModal}
       />
     </div>
   );

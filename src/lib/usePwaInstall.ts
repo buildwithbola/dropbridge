@@ -14,6 +14,12 @@ export type PwaPlatform =
   | "chromium-desktop"
   | "other";
 
+export interface UsePwaInstallOptions {
+  autoPromptDelayMs?: number;
+}
+
+const INSTALL_DISMISSED_KEY = "dropbridge-install-dismissed-v1";
+
 let deferredPromptGlobal: BeforeInstallPromptEvent | null = null;
 let listenersBound = false;
 const promptSubscribers = new Set<() => void>();
@@ -25,6 +31,10 @@ function notifySubscribers() {
 function bindGlobalListeners() {
   if (listenersBound || typeof window === "undefined") return;
   listenersBound = true;
+
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.register("/sw.js").catch(() => {});
+  }
 
   window.addEventListener("beforeinstallprompt", (e: Event) => {
     e.preventDefault();
@@ -62,7 +72,17 @@ function checkIsStandalone(): boolean {
   );
 }
 
-export function usePwaInstall() {
+function wasDismissedThisSession(): boolean {
+  if (typeof window === "undefined") return false;
+  try {
+    return sessionStorage.getItem(INSTALL_DISMISSED_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+export function usePwaInstall(options?: UsePwaInstallOptions) {
+  const autoPromptDelayMs = options?.autoPromptDelayMs;
   const [canNativePrompt, setCanNativePrompt] = useState(false);
   const [isStandalone, setIsStandalone] = useState(false);
   const [platform, setPlatform] = useState<PwaPlatform>("chromium-desktop");
@@ -76,7 +96,11 @@ export function usePwaInstall() {
 
     const sub = () => {
       setCanNativePrompt(Boolean(deferredPromptGlobal));
-      setIsStandalone(checkIsStandalone());
+      const standalone = checkIsStandalone();
+      setIsStandalone(standalone);
+      if (standalone) {
+        setShowGuideModal(false);
+      }
     };
     promptSubscribers.add(sub);
 
@@ -84,29 +108,61 @@ export function usePwaInstall() {
     const onMediaChange = () => setIsStandalone(checkIsStandalone());
     media.addEventListener?.("change", onMediaChange);
 
+    let autoTimer: ReturnType<typeof setTimeout> | null = null;
+    if (
+      typeof autoPromptDelayMs === "number" &&
+      autoPromptDelayMs >= 0 &&
+      !checkIsStandalone() &&
+      !wasDismissedThisSession()
+    ) {
+      autoTimer = setTimeout(() => {
+        if (!checkIsStandalone() && !wasDismissedThisSession()) {
+          setShowGuideModal(true);
+        }
+      }, autoPromptDelayMs);
+    }
+
     return () => {
       promptSubscribers.delete(sub);
       media.removeEventListener?.("change", onMediaChange);
+      if (autoTimer) clearTimeout(autoTimer);
     };
+  }, [autoPromptDelayMs]);
+
+  const openInstallModal = useCallback(() => {
+    setShowGuideModal(true);
   }, []);
 
-  const triggerInstall = useCallback(async () => {
-    if (deferredPromptGlobal) {
-      try {
-        await deferredPromptGlobal.prompt();
-        const res = await deferredPromptGlobal.userChoice.catch(() => ({
-          outcome: "dismissed" as const,
-        }));
-        if (res.outcome === "accepted") {
-          deferredPromptGlobal = null;
-          setCanNativePrompt(false);
-          setIsStandalone(true);
-        }
-        return;
-      } catch {
-        // fallback to manual guide modal
-      }
+  const dismissInstallModal = useCallback(() => {
+    try {
+      sessionStorage.setItem(INSTALL_DISMISSED_KEY, "1");
+    } catch {
+      // ignore storage errors
     }
+    setShowGuideModal(false);
+  }, []);
+
+  const triggerNativeInstall = useCallback(async (): Promise<boolean> => {
+    if (!deferredPromptGlobal) return false;
+    try {
+      await deferredPromptGlobal.prompt();
+      const res = await deferredPromptGlobal.userChoice.catch(() => ({
+        outcome: "dismissed" as const,
+      }));
+      if (res.outcome === "accepted") {
+        deferredPromptGlobal = null;
+        setCanNativePrompt(false);
+        setIsStandalone(true);
+        setShowGuideModal(false);
+        return true;
+      }
+    } catch {
+      // fallback to manual instructions visible in modal
+    }
+    return false;
+  }, []);
+
+  const triggerInstall = useCallback(() => {
     setShowGuideModal(true);
   }, []);
 
@@ -116,6 +172,9 @@ export function usePwaInstall() {
     platform,
     showGuideModal,
     setShowGuideModal,
+    openInstallModal,
+    dismissInstallModal,
+    triggerNativeInstall,
     triggerInstall,
   };
 }

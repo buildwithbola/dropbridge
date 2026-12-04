@@ -1,17 +1,25 @@
 "use client";
 
 import React, { useEffect } from "react";
-import { Check, Laptop, PlusSquare, Share, Smartphone, X } from "lucide-react";
+import { Check, Download, Laptop, PlusSquare, Share, Smartphone, X } from "lucide-react";
 import type { PwaPlatform } from "@/lib/usePwaInstall";
 import { DropBridgeLogo } from "./DropBridgeLogo";
 
 interface PwaInstallModalProps {
   open: boolean;
   platform: PwaPlatform;
+  canNativePrompt?: boolean;
+  onNativeInstall?: () => Promise<boolean> | void;
   onClose: () => void;
 }
 
-export function PwaInstallModal({ open, platform, onClose }: PwaInstallModalProps) {
+export function PwaInstallModal({
+  open,
+  platform,
+  canNativePrompt = false,
+  onNativeInstall,
+  onClose,
+}: PwaInstallModalProps) {
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
@@ -33,13 +41,13 @@ export function PwaInstallModal({ open, platform, onClose }: PwaInstallModalProp
     ? "Add DropBridge to your Mac Dock"
     : isAndroid
     ? "Install DropBridge on Android"
-    : "Install DropBridge App (PWA)";
+    : "Install DropBridge App";
 
   const steps = isIos
     ? [
         {
           num: "01",
-          text: "Tap the Share button in Safari's bottom or top toolbar.",
+          text: "Tap the Share button in Safari's toolbar.",
           icon: Share,
         },
         {
@@ -49,7 +57,7 @@ export function PwaInstallModal({ open, platform, onClose }: PwaInstallModalProp
         },
         {
           num: "03",
-          text: "Tap Add — DropBridge launches full-screen straight into the Bridge App.",
+          text: "Tap Add. DropBridge opens full-screen straight into your Bridge.",
           icon: Smartphone,
         },
       ]
@@ -57,17 +65,17 @@ export function PwaInstallModal({ open, platform, onClose }: PwaInstallModalProp
     ? [
         {
           num: "01",
-          text: "In Safari's top macOS menu bar, click File.",
+          text: "In Safari's top menu bar, click File.",
           icon: Laptop,
         },
         {
           num: "02",
-          text: 'Select "Add to Dock…" and confirm DropBridge.',
+          text: 'Select "Add to Dock..." and confirm DropBridge.',
           icon: PlusSquare,
         },
         {
           num: "03",
-          text: "Launch DropBridge directly from your Dock or Spotlight anytime.",
+          text: "Open DropBridge directly from your Dock or Spotlight anytime.",
           icon: Check,
         },
       ]
@@ -75,17 +83,17 @@ export function PwaInstallModal({ open, platform, onClose }: PwaInstallModalProp
     ? [
         {
           num: "01",
-          text: "Open Chrome's 3-dot menu in the top-right corner.",
+          text: "Tap Chrome's 3-dot menu in the top-right corner.",
           icon: Smartphone,
         },
         {
           num: "02",
-          text: 'Tap "Add to Home screen" → "Install" (also enables Android Share Sheet).',
+          text: 'Tap "Add to Home screen", then tap "Install" to add the app and Android Share option.',
           icon: PlusSquare,
         },
         {
           num: "03",
-          text: "Share links or open DropBridge directly from your home screen.",
+          text: "Share links or open DropBridge right from your home screen.",
           icon: Check,
         },
       ]
@@ -97,12 +105,12 @@ export function PwaInstallModal({ open, platform, onClose }: PwaInstallModalProp
         },
         {
           num: "02",
-          text: 'Or open Browser Menu (⋮) → "Save and share" → "Install DropBridge…".',
+          text: 'Or open Browser Menu (⋮), choose "Save and share", then click "Install DropBridge...".',
           icon: PlusSquare,
         },
         {
           num: "03",
-          text: "Pin DropBridge to your Windows Taskbar, macOS Dock, or Linux launcher—zero bloat.",
+          text: "Pin DropBridge to your Windows Taskbar, macOS Dock, or Linux launcher.",
           icon: Check,
         },
       ];
@@ -113,11 +121,11 @@ export function PwaInstallModal({ open, platform, onClose }: PwaInstallModalProp
       aria-modal="true"
       aria-label={title}
       onClick={onClose}
-      className="fixed inset-0 z-50 flex items-center justify-center bg-[#061321]/80 p-4 backdrop-blur-md db-fade-up"
+      className="fixed inset-0 z-[90] flex items-center justify-center bg-[#061321]/75 p-4 backdrop-blur-md db-fade-up"
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-md overflow-hidden rounded-3xl border border-[var(--db-border-strong)] bg-[var(--db-card)] text-[var(--db-ink)] shadow-2xl"
+        className="max-h-[90dvh] w-full max-w-md overflow-y-auto db-scroll rounded-3xl border border-[var(--db-border-strong)] bg-[var(--db-card)] text-[var(--db-ink)] shadow-2xl"
       >
         {/* Sapphire Modal Header */}
         <div className="db-sapphire-grid flex items-center justify-between gap-3 px-6 py-4 text-white">
@@ -132,17 +140,17 @@ export function PwaInstallModal({ open, platform, onClose }: PwaInstallModalProp
           </button>
         </div>
 
-        <div className="p-6 space-y-5">
+        <div className="p-5 sm:p-6 space-y-5">
           <div>
             <span className="inline-flex items-center rounded-md bg-[#FF5A36]/12 px-2 py-0.5 font-mono-code text-[11px] font-semibold text-[#FF5A36]">
-              ZERO-BLOAT PWA
+              INSTALL APP
             </span>
             <h2 className="mt-2 font-display text-xl font-extrabold tracking-tight">
               {title}
             </h2>
             <p className="mt-1 text-xs leading-relaxed text-[var(--db-muted)]">
-              Runs as a standalone app across Windows, macOS, Linux, Android &amp; iPhone with
-              no heavy installers or port conflicts.
+              Add DropBridge to your device so you can launch it in one tap on Windows, macOS,
+              Linux, Android, or iPhone.
             </p>
           </div>
 
@@ -170,13 +178,33 @@ export function PwaInstallModal({ open, platform, onClose }: PwaInstallModalProp
             })}
           </div>
 
-          <button
-            type="button"
-            onClick={onClose}
-            className="db-btn-coral h-11 w-full rounded-xl text-xs font-bold cursor-pointer"
-          >
-            Got it
-          </button>
+          <div className="flex flex-col sm:flex-row-reverse gap-2.5 pt-1">
+            {canNativePrompt && onNativeInstall ? (
+              <button
+                type="button"
+                onClick={() => void onNativeInstall()}
+                className="db-btn-coral inline-flex h-11 w-full shrink-0 sm:w-auto sm:flex-1 items-center justify-center gap-2 rounded-xl px-4 text-xs font-bold cursor-pointer"
+              >
+                <Download className="h-4 w-4" />
+                <span>Install DropBridge Now</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={onClose}
+                className="db-btn-coral inline-flex h-11 w-full shrink-0 sm:w-auto sm:flex-1 items-center justify-center rounded-xl px-4 text-xs font-bold cursor-pointer"
+              >
+                Got it
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onClose}
+              className="inline-flex h-11 w-full shrink-0 sm:w-auto items-center justify-center rounded-xl border border-[var(--db-border-strong)] bg-[var(--db-surface)] px-4 text-xs font-semibold text-[var(--db-muted)] hover:text-[var(--db-ink)] transition-colors cursor-pointer"
+            >
+              Maybe later
+            </button>
+          </div>
         </div>
       </div>
     </div>

@@ -47,11 +47,13 @@ export function DropBridgeApp() {
 
   const {
     isStandalone,
+    canNativePrompt,
     platform,
     showGuideModal,
-    setShowGuideModal,
-    triggerInstall,
-  } = usePwaInstall();
+    openInstallModal,
+    dismissInstallModal,
+    triggerNativeInstall,
+  } = usePwaInstall({ autoPromptDelayMs: 2200 });
 
   const [snapshot, setSnapshot] = useState<BridgeSnapshot>(() => {
     const engine = new DropBridgeEngine();
@@ -405,7 +407,7 @@ export function DropBridgeApp() {
           onForgetTrusted={handleForgetTrusted}
           onRemoveHistoryEntry={handleRemoveHistoryEntry}
           onClearHistory={handleClearHistory}
-          onInstallPwa={triggerInstall}
+          onInstallPwa={openInstallModal}
           onPickAutoSaveFolder={handlePickAutoSaveFolder}
           onDisableAutoSaveFolder={handleDisableAutoSaveFolder}
         />
@@ -435,7 +437,7 @@ export function DropBridgeApp() {
           onForgetTrusted={handleForgetTrusted}
           onRemoveHistoryEntry={handleRemoveHistoryEntry}
           onClearHistory={handleClearHistory}
-          onInstallPwa={triggerInstall}
+          onInstallPwa={openInstallModal}
         />
       </div>
 
@@ -446,7 +448,9 @@ export function DropBridgeApp() {
       <PwaInstallModal
         open={showGuideModal}
         platform={platform}
-        onClose={() => setShowGuideModal(false)}
+        canNativePrompt={canNativePrompt}
+        onNativeInstall={triggerNativeInstall}
+        onClose={dismissInstallModal}
       />
     </>
   );
