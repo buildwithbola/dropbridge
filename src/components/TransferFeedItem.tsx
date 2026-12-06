@@ -17,6 +17,7 @@ import {
   Image as ImageIcon,
   Link2,
   MessageSquareText,
+  Package,
   ShieldCheck,
   X,
 } from "lucide-react";
@@ -46,6 +47,10 @@ function FileTypeIcon({
   canPreview: boolean;
   onPreview?: () => void;
 }) {
+  const isAndroidPackage =
+    item.mimeType === "application/vnd.android.package-archive" ||
+    /\.(apk|apks|xapk|aab)$/i.test(item.name);
+
   const content =
     item.previewType === "image" && item.blobUrl ? (
       <img
@@ -63,6 +68,8 @@ function FileTypeIcon({
           <FileAudio className="h-5 w-5" />
         ) : item.previewType === "pdf" ? (
           <FileText className="h-5 w-5" />
+        ) : isAndroidPackage ? (
+          <Package className="h-5 w-5" />
         ) : (
           <FileIcon className="h-5 w-5" />
         )}

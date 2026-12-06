@@ -56,22 +56,20 @@
         {
           "name": "media",
           "accept": [
+            "*/*",
+            "application/vnd.android.package-archive",
+            "application/octet-stream",
+            "application/*",
             "image/*",
             "video/*",
             "audio/*",
-            "application/pdf",
             "text/*",
-            "application/zip",
-            "application/msword",
-            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-            "application/vnd.ms-excel",
-            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            "application/vnd.ms-powerpoint",
-            "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            ".apk", ".apks", ".xapk", ".aab",
             ".jpg", ".jpeg", ".png", ".webp", ".gif", ".heic", ".avif",
             ".mp4", ".mov", ".webm", ".mkv",
             ".mp3", ".wav", ".m4a", ".ogg",
-            ".pdf", ".txt", ".csv", ".json", ".zip",
+            ".pdf", ".txt", ".csv", ".json",
+            ".zip", ".rar", ".7z", ".tar", ".gz",
             ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx"
           ]
         }
@@ -91,6 +89,12 @@
         "application/vnd.openxmlformats-officedocument.wordprocessingml.document": [".docx"],
         "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": [".xlsx"],
         "application/vnd.openxmlformats-officedocument.presentationml.presentation": [".pptx"]
+      }
+    },
+    {
+      "action": "/bridge",
+      "accept": {
+        "application/vnd.android.package-archive": [".apk", ".apks", ".xapk", ".aab"]
       }
     }
   ]

@@ -1,4 +1,4 @@
-const CACHE_NAME = "dropbridge-shell-v4";
+const CACHE_NAME = "dropbridge-shell-v5";
 const SHARE_DB_NAME = "dropbridge-share-intake-v1";
 const SHARE_STORE_NAME = "pending";
 const SHELL_ASSETS = [
@@ -37,6 +37,22 @@ function saveShareIntakeRecord(record) {
   });
 }
 
+function normalizeSharedFile(val, index) {
+  if (!(val instanceof Blob)) return null;
+  if (val instanceof File && val.name) {
+    return val;
+  }
+  if (val.size <= 0) return null;
+  const fallbackName =
+    val.type === "application/vnd.android.package-archive"
+      ? `shared-app-${index}.apk`
+      : `shared-file-${index}.bin`;
+  return new File([val], fallbackName, {
+    type: val.type || "application/octet-stream",
+    lastModified: Date.now(),
+  });
+}
+
 async function handleWebShareTargetPost(request) {
   try {
     const formData = await request.formData();
@@ -51,20 +67,29 @@ async function handleWebShareTargetPost(request) {
 
     const files = [];
     const seenFiles = new Set();
+    let fileIndex = 1;
     for (const val of formData.getAll("media")) {
-      if (val instanceof File && val.name && !seenFiles.has(val)) {
-        seenFiles.add(val);
-        files.push(val);
+      if (val instanceof Blob && !seenFiles.has(val)) {
+        const normalized = normalizeSharedFile(val, fileIndex);
+        if (normalized) {
+          seenFiles.add(val);
+          files.push(normalized);
+          fileIndex += 1;
+        }
       }
     }
     for (const [, val] of formData.entries()) {
-      if (val instanceof File && val.name && !seenFiles.has(val)) {
-        seenFiles.add(val);
-        files.push(val);
+      if (val instanceof Blob && !seenFiles.has(val)) {
+        const normalized = normalizeSharedFile(val, fileIndex);
+        if (normalized) {
+          seenFiles.add(val);
+          files.push(normalized);
+          fileIndex += 1;
+        }
       }
     }
 
-    const combinedText = textParts.join(" — ").slice(0, 4000);
+    const combinedText = textParts.join(" - ").slice(0, 4000);
     await saveShareIntakeRecord({
       id: `share_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
       createdAt: Date.now(),

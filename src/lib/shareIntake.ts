@@ -64,7 +64,13 @@ export async function consumePendingShareIntake(): Promise<{
                   files.push(
                     f instanceof File
                       ? f
-                      : new File([f], "shared-file", { type: (f as Blob).type || "application/octet-stream" })
+                      : new File(
+                          [f],
+                          (f as Blob).type === "application/vnd.android.package-archive"
+                            ? "shared-app.apk"
+                            : "shared-file",
+                          { type: (f as Blob).type || "application/octet-stream" }
+                        )
                   );
                 }
               }
