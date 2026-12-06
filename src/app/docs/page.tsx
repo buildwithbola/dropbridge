@@ -339,8 +339,8 @@ export default function DocsPage() {
                 },
                 {
                   icon: Smartphone,
-                  title: "Pure Cross-Platform PWA Install",
-                  body: "Install DropBridge directly from Chrome, Edge, or Safari onto Windows, macOS, Linux, Android (with native Share Sheet), and iPhone—zero 170 MB bloat.",
+                  title: "OS Share Sheet & PC File Handlers",
+                  body: "Install DropBridge in Chrome or Edge on Android and Windows/PC to show DropBridge in your system Share popup for photos, videos, PDFs, and links, plus Right-click > Open with on desktop. (Note: iOS Safari does not support third-party PWA share menu targets.)",
                 },
                 {
                   icon: Zap,

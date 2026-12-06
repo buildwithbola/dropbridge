@@ -1,12 +1,17 @@
 {
+  "id": "/bridge",
   "name": "DropBridge",
   "short_name": "DropBridge",
   "description": "Bridge the gap between screen and pocket. Zero-hassle PC-to-phone file, photo, video, and clipboard transfers.",
   "start_url": "/bridge",
+  "scope": "/",
   "display": "standalone",
   "background_color": "#10375C",
   "theme_color": "#10375C",
   "orientation": "any",
+  "launch_handler": {
+    "client_mode": ["focus-existing", "auto"]
+  },
   "icons": [
     {
       "src": "/icons/icon-192.png",
@@ -15,10 +20,22 @@
       "purpose": "any"
     },
     {
+      "src": "/icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "maskable"
+    },
+    {
       "src": "/icons/icon-512.png",
       "sizes": "512x512",
       "type": "image/png",
-      "purpose": "any maskable"
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
     },
     {
       "src": "/icons/icon.svg",
@@ -28,12 +45,53 @@
     }
   ],
   "share_target": {
-    "action": "/api/share-target",
-    "method": "GET",
+    "action": "/share-target",
+    "method": "POST",
+    "enctype": "multipart/form-data",
     "params": {
-      "title": "shared_title",
-      "text": "shared_text",
-      "url": "shared_url"
+      "title": "title",
+      "text": "text",
+      "url": "url",
+      "files": [
+        {
+          "name": "media",
+          "accept": [
+            "image/*",
+            "video/*",
+            "audio/*",
+            "application/pdf",
+            "text/*",
+            "application/zip",
+            "application/msword",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "application/vnd.ms-excel",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            "application/vnd.ms-powerpoint",
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            ".jpg", ".jpeg", ".png", ".webp", ".gif", ".heic", ".avif",
+            ".mp4", ".mov", ".webm", ".mkv",
+            ".mp3", ".wav", ".m4a", ".ogg",
+            ".pdf", ".txt", ".csv", ".json", ".zip",
+            ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx"
+          ]
+        }
+      ]
     }
-  }
+  },
+  "file_handlers": [
+    {
+      "action": "/bridge",
+      "accept": {
+        "image/*": [".png", ".jpg", ".jpeg", ".webp", ".gif", ".heic", ".avif", ".svg"],
+        "video/*": [".mp4", ".mov", ".webm", ".mkv", ".m4v"],
+        "audio/*": [".mp3", ".wav", ".m4a", ".ogg", ".flac"],
+        "application/pdf": [".pdf"],
+        "text/plain": [".txt", ".csv", ".md", ".json"],
+        "application/zip": [".zip"],
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document": [".docx"],
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": [".xlsx"],
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation": [".pptx"]
+      }
+    }
+  ]
 }

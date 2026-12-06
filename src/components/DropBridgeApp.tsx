@@ -10,6 +10,7 @@ import {
   removeHistoryEntry,
   type HistoryEntry,
 } from "@/lib/historyStore";
+import { consumePendingShareIntake } from "@/lib/shareIntake";
 import {
   forgetTrustedDevice,
   getAutoRejoinEnabled,
@@ -38,10 +39,23 @@ interface DirectoryPickerHandle {
   }>;
 }
 
+interface LaunchFileHandleLike {
+  getFile: () => Promise<File>;
+}
+
+interface LaunchParamsLike {
+  files?: LaunchFileHandleLike[];
+}
+
+interface LaunchQueueLike {
+  setConsumer: (cb: (launchParams: LaunchParamsLike) => void) => void;
+}
+
 export function DropBridgeApp() {
   const searchParams = useSearchParams();
   const engineRef = useRef<DropBridgeEngine | null>(null);
   const sharedHandledRef = useRef(false);
+  const pendingShareRef = useRef<{ files: File[]; texts: string[] }>({ files: [], texts: [] });
   const dirHandleRef = useRef<DirectoryPickerHandle | null>(null);
   const loggedHistoryIdsRef = useRef<Set<string>>(new Set());
 
@@ -78,11 +92,97 @@ export function DropBridgeApp() {
 
   const joinParam = searchParams.get("join");
   const sharedParam = searchParams.get("shared");
+  const sharedIntakeParam = searchParams.get("shared_intake");
 
-  // Register lightweight PWA service worker + detect File System Access API
+  const flushPendingShares = useCallback(() => {
+    const engine = engineRef.current;
+    if (!engine) return;
+
+    if (pendingShareRef.current.files.length > 0) {
+      const filesToSend = pendingShareRef.current.files.splice(
+        0,
+        pendingShareRef.current.files.length
+      );
+      engine.sendFiles(filesToSend);
+    }
+
+    const snap = engine.getSnapshot();
+    const canSendText = snap.connectionState === "connected" || snap.hasBond;
+    if (canSendText && pendingShareRef.current.texts.length > 0) {
+      const remainingTexts: string[] = [];
+      for (const txt of pendingShareRef.current.texts) {
+        if (!engine.sendText(txt)) {
+          remainingTexts.push(txt);
+        }
+      }
+      pendingShareRef.current.texts = remainingTexts;
+    }
+  }, []);
+
+  const ingestPendingShare = useCallback(async () => {
+    const { files, texts } = await consumePendingShareIntake();
+    if (files.length > 0) {
+      pendingShareRef.current.files.push(...files);
+    }
+    if (texts.length > 0) {
+      pendingShareRef.current.texts.push(...texts);
+    }
+    if (typeof window !== "undefined") {
+      const url = new URL(window.location.href);
+      if (url.searchParams.has("shared_intake")) {
+        url.searchParams.delete("shared_intake");
+        window.history.replaceState(null, "", `${url.pathname}${url.search}`);
+      }
+    }
+    flushPendingShares();
+  }, [flushPendingShares]);
+
+  // Register PWA service worker, listen for SW share-intake messages & Desktop File Handlers (launchQueue)
   useEffect(() => {
     if ("serviceWorker" in navigator) {
       navigator.serviceWorker.register("/sw.js").catch(() => {});
+      const onSwMessage = (ev: MessageEvent) => {
+        if (ev.data?.type === "dropbridge-share-intake") {
+          void ingestPendingShare();
+        }
+      };
+      navigator.serviceWorker.addEventListener("message", onSwMessage);
+
+      const lq = (window as unknown as { launchQueue?: LaunchQueueLike }).launchQueue;
+      if (lq && typeof lq.setConsumer === "function") {
+        lq.setConsumer(async (launchParams) => {
+          if (!launchParams?.files || launchParams.files.length === 0) return;
+          const resolved = await Promise.all(launchParams.files.map((h) => h.getFile()));
+          const valid = resolved.filter(Boolean);
+          if (valid.length > 0) {
+            pendingShareRef.current.files.push(...valid);
+            flushPendingShares();
+          }
+        });
+      }
+
+      setCanUseFolderAutoSave(
+        typeof window !== "undefined" &&
+          "showDirectoryPicker" in window &&
+          window.isSecureContext
+      );
+
+      return () => {
+        navigator.serviceWorker.removeEventListener("message", onSwMessage);
+      };
+    }
+
+    const lq = (window as unknown as { launchQueue?: LaunchQueueLike }).launchQueue;
+    if (lq && typeof lq.setConsumer === "function") {
+      lq.setConsumer(async (launchParams) => {
+        if (!launchParams?.files || launchParams.files.length === 0) return;
+        const resolved = await Promise.all(launchParams.files.map((h) => h.getFile()));
+        const valid = resolved.filter(Boolean);
+        if (valid.length > 0) {
+          pendingShareRef.current.files.push(...valid);
+          flushPendingShares();
+        }
+      });
     }
 
     setCanUseFolderAutoSave(
@@ -90,7 +190,7 @@ export function DropBridgeApp() {
         "showDirectoryPicker" in window &&
         window.isSecureContext
     );
-  }, []);
+  }, [flushPendingShares, ingestPendingShare]);
 
   // Capture runtime origin, persistent history, trusted devices & LAN IP
   useEffect(() => {
@@ -190,18 +290,29 @@ export function DropBridgeApp() {
     };
   }, [joinParam, handleAutoSaveIncoming]);
 
-  // If opened from Android Share Target (?shared=...), auto-send as soon as connected
+  // Consume OS Share Target intake (?shared_intake=1) and flush queued shares when connected/bonded
+  useEffect(() => {
+    void ingestPendingShare();
+  }, [sharedIntakeParam, ingestPendingShare]);
+
+  useEffect(() => {
+    if (snapshot.connectionState === "connected" || snapshot.hasBond) {
+      flushPendingShares();
+    }
+  }, [snapshot.connectionState, snapshot.hasBond, flushPendingShares]);
+
+  // If opened from cold fallback Share Target (?shared=...), auto-send when connected or bonded
   useEffect(() => {
     if (
       sharedParam &&
       !sharedHandledRef.current &&
-      snapshot.connectionState === "connected" &&
+      (snapshot.connectionState === "connected" || snapshot.hasBond) &&
       engineRef.current
     ) {
       sharedHandledRef.current = true;
       engineRef.current.sendText(sharedParam);
     }
-  }, [sharedParam, snapshot.connectionState]);
+  }, [sharedParam, snapshot.connectionState, snapshot.hasBond]);
 
   // Global drag-and-drop + Ctrl+V paste anywhere on the window
   useEffect(() => {

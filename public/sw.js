@@ -1,4 +1,6 @@
-const CACHE_NAME = "dropbridge-shell-v3";
+const CACHE_NAME = "dropbridge-shell-v4";
+const SHARE_DB_NAME = "dropbridge-share-intake-v1";
+const SHARE_STORE_NAME = "pending";
 const SHELL_ASSETS = [
   "/",
   "/bridge",
@@ -8,6 +10,73 @@ const SHELL_ASSETS = [
   "/icons/icon-192.png",
   "/icons/icon-512.png",
 ];
+
+function saveShareIntakeRecord(record) {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(SHARE_DB_NAME, 1);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(SHARE_STORE_NAME)) {
+        db.createObjectStore(SHARE_STORE_NAME, { keyPath: "id" });
+      }
+    };
+    req.onerror = () => reject(req.error);
+    req.onsuccess = () => {
+      const db = req.result;
+      const tx = db.transaction(SHARE_STORE_NAME, "readwrite");
+      tx.objectStore(SHARE_STORE_NAME).put(record);
+      tx.oncomplete = () => {
+        db.close();
+        resolve();
+      };
+      tx.onerror = () => {
+        db.close();
+        reject(tx.error);
+      };
+    };
+  });
+}
+
+async function handleWebShareTargetPost(request) {
+  try {
+    const formData = await request.formData();
+    const textParts = [];
+    for (const key of ["url", "text", "title"]) {
+      const val = formData.get(key);
+      if (typeof val === "string" && val.trim()) {
+        const clean = val.trim();
+        if (!textParts.includes(clean)) textParts.push(clean);
+      }
+    }
+
+    const files = [];
+    const seenFiles = new Set();
+    for (const val of formData.getAll("media")) {
+      if (val instanceof File && val.name && !seenFiles.has(val)) {
+        seenFiles.add(val);
+        files.push(val);
+      }
+    }
+    for (const [, val] of formData.entries()) {
+      if (val instanceof File && val.name && !seenFiles.has(val)) {
+        seenFiles.add(val);
+        files.push(val);
+      }
+    }
+
+    const combinedText = textParts.join(" — ").slice(0, 4000);
+    await saveShareIntakeRecord({
+      id: `share_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+      createdAt: Date.now(),
+      text: combinedText,
+      files,
+    });
+  } catch {
+    // Still redirect cleanly into the Bridge app
+  }
+
+  return Response.redirect(new URL("/bridge?shared_intake=1", self.location.origin).href, 303);
+}
 
 self.addEventListener("install", (event) => {
   self.skipWaiting();
@@ -26,9 +95,16 @@ self.addEventListener("activate", (event) => {
 });
 
 self.addEventListener("fetch", (event) => {
-  if (event.request.method !== "GET") return;
   const url = new URL(event.request.url);
   if (url.origin !== self.location.origin) return;
+
+  // Web Share Target Level 2 (POST multipart/form-data from Android / Windows Share Sheet)
+  if (event.request.method === "POST" && url.pathname === "/share-target") {
+    event.respondWith(handleWebShareTargetPost(event.request));
+    return;
+  }
+
+  if (event.request.method !== "GET") return;
   // Never intercept API routes or Next.js App Router RSC flight requests
   if (url.pathname.startsWith("/api/")) return;
   if (url.searchParams.has("_rsc") || event.request.headers.get("RSC") === "1") return;

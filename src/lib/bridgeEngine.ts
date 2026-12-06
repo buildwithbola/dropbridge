@@ -219,6 +219,8 @@ export class DropBridgeEngine {
   private isSendingLoopActive = false;
   private isSyncingInbox = false;
   private processedDropIds = new Set<string>();
+  private bootProbePending = false;
+  private bootProbeTimer: ReturnType<typeof setTimeout> | null = null;
 
   private wakeLockSentinel: WakeLockSentinel | null = null;
   private lifecycleCleanup: (() => void) | null = null;
@@ -302,6 +304,13 @@ export class DropBridgeEngine {
       this.activeBond = existingBond;
       this.canonicalSecretOwner = existingBond.roomCode === this.hostIdentity.roomCode;
       this.isRoomCreator = true;
+      this.bootProbePending = true;
+      if (this.bootProbeTimer) clearTimeout(this.bootProbeTimer);
+      this.bootProbeTimer = setTimeout(() => {
+        this.bootProbePending = false;
+        this.bootProbeTimer = null;
+        this.drainOutgoingQueue();
+      }, 2200);
       this.pendingIntent = { action: "create", code: existingBond.roomCode };
       this.emit({
         localDevice,
@@ -619,6 +628,11 @@ export class DropBridgeEngine {
       clearTimeout(this.peerLeftVerifyTimer);
       this.peerLeftVerifyTimer = null;
     }
+    if (this.bootProbeTimer) {
+      clearTimeout(this.bootProbeTimer);
+      this.bootProbeTimer = null;
+    }
+    this.bootProbePending = false;
   }
 
   private isDataChannelHealthy(): boolean {
@@ -630,6 +644,9 @@ export class DropBridgeEngine {
   }
 
   private isActivelyHandshaking(): boolean {
+    if (this.bootProbePending) {
+      return true;
+    }
     if (this.state.connectionState === "handshaking" || this.state.connectionState === "joining") {
       return true;
     }
@@ -1123,6 +1140,12 @@ export class DropBridgeEngine {
       case "peer-joined": {
         const incomingPeerId = String(msg.peerId || "");
         const device = msg.device as DeviceInfo;
+
+        this.bootProbePending = false;
+        if (this.bootProbeTimer) {
+          clearTimeout(this.bootProbeTimer);
+          this.bootProbeTimer = null;
+        }
 
         if (this.peerLeftVerifyTimer) {
           clearTimeout(this.peerLeftVerifyTimer);
@@ -1849,7 +1872,7 @@ export class DropBridgeEngine {
         { text: item.text, createdAt: item.createdAt },
         bond.pairSecret
       );
-      await fetch("/api/inbox", {
+      const res = await fetch("/api/inbox", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -1864,6 +1887,9 @@ export class DropBridgeEngine {
           encryptedMeta,
         }),
       });
+      if (res.ok && this.isLivePeerReady()) {
+        this.sendControl({ type: "sync-inbox", pairId: bond.pairId });
+      }
     } catch {
       // ignore transient network error
     }
@@ -1950,6 +1976,9 @@ export class DropBridgeEngine {
         }),
       });
       if (!regRes.ok) throw new Error("Inbox registration failed");
+      if (this.isLivePeerReady()) {
+        this.sendControl({ type: "sync-inbox", pairId: bond.pairId });
+      }
 
       const elapsedSec = Math.max(0.02, (performance.now() - startedAt) / 1000);
       const finalSpeed = file.size > 0 ? Math.round(file.size / elapsedSec) : 0;
@@ -2096,6 +2125,13 @@ export class DropBridgeEngine {
 
       case "dc-pong": {
         // lastDcRxAt already updated in dc.onmessage
+        break;
+      }
+
+      case "sync-inbox": {
+        if (this.activeBond) {
+          void this.syncOfflineInbox();
+        }
         break;
       }
 

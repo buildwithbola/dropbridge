@@ -88,12 +88,12 @@ export function PwaInstallModal({
         },
         {
           num: "02",
-          text: 'Tap "Add to Home screen", then tap "Install" to add the app and Android Share option.',
+          text: 'Tap "Add to Home screen", then tap "Install" to add DropBridge to your phone.',
           icon: PlusSquare,
         },
         {
           num: "03",
-          text: "Share links or open DropBridge right from your home screen.",
+          text: "Share photos, videos, PDFs, or links to DropBridge straight from your Share menu.",
           icon: Check,
         },
       ]
@@ -110,7 +110,7 @@ export function PwaInstallModal({
         },
         {
           num: "03",
-          text: "Pin DropBridge to your Windows Taskbar, macOS Dock, or Linux launcher.",
+          text: "DropBridge appears in your PC Share menu and Right-click > Open with menu.",
           icon: Check,
         },
       ];
