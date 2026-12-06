@@ -50,9 +50,6 @@ export async function POST(request: NextRequest) {
           allowedContentTypes: ["application/octet-stream"],
         };
       },
-      onUploadCompleted: async () => {
-        // Metadata registration happens explicitly after client encryption succeeds.
-      },
     });
     return NextResponse.json(jsonResponse);
   } catch (err) {

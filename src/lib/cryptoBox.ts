@@ -174,15 +174,19 @@ export async function encryptBytes(plain: Uint8Array, pairSecret: string): Promi
 
   if (hasSubtle) {
     const key = await importAesKey(pairSecret);
-    const plainCopy = new Uint8Array(plain.byteLength);
-    plainCopy.set(plain);
     const ivCopy = new Uint8Array(nonce.byteLength);
     ivCopy.set(nonce);
+    const plainSource =
+      plain.byteOffset === 0 &&
+      plain.byteLength === plain.buffer.byteLength &&
+      plain.buffer instanceof ArrayBuffer
+        ? plain.buffer
+        : plain.slice().buffer;
     const encrypted = new Uint8Array(
       await globalThis.crypto.subtle.encrypt(
         { name: "AES-GCM", iv: ivCopy.buffer },
         key,
-        plainCopy.buffer
+        plainSource
       )
     );
     const packet = new Uint8Array(1 + 12 + encrypted.byteLength);
@@ -219,13 +223,14 @@ export async function decryptBytes(packet: Uint8Array, pairSecret: string): Prom
     const key = await importAesKey(pairSecret);
     const ivCopy = new Uint8Array(12);
     ivCopy.set(nonce);
-    const cipherSlice = packet.subarray(13);
-    const cipherCopy = new Uint8Array(cipherSlice.byteLength);
-    cipherCopy.set(cipherSlice);
+    const cipherSource =
+      packet.buffer instanceof ArrayBuffer
+        ? new Uint8Array(packet.buffer, packet.byteOffset + 13, packet.byteLength - 13)
+        : packet.subarray(13).slice();
     const plain = await globalThis.crypto.subtle.decrypt(
       { name: "AES-GCM", iv: ivCopy.buffer },
       key,
-      cipherCopy.buffer
+      cipherSource
     );
     return new Uint8Array(plain);
   }
