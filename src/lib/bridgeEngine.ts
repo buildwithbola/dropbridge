@@ -758,15 +758,12 @@ export class DropBridgeEngine {
   }
 
   private scheduleInboxSafetySync(): void {
-    if (this.destroyed) return;
-    if (this.inboxPollTimer) clearTimeout(this.inboxPollTimer);
-    this.inboxPollTimer = setTimeout(async () => {
-      if (this.destroyed) return;
-      if (this.activeBond) {
-        await this.syncOfflineInbox();
-      }
-      this.scheduleInboxSafetySync();
-    }, 25_000);
+    // Event-driven inbox sync only (start, visibilitychange, online, dc.onopen, bridge-hello, sync-inbox).
+    // Never poll Vercel Blob list() on a timer so monthly Blob Advanced Operations stay near zero.
+    if (this.inboxPollTimer) {
+      clearTimeout(this.inboxPollTimer);
+      this.inboxPollTimer = null;
+    }
   }
 
   // ---------------- HTTP SIGNALING (Stateless fra1 Atomic Store) ----------------
@@ -2153,7 +2150,11 @@ export class DropBridgeEngine {
         });
       } else {
         this.sendRelayNotice({ type: "cloud-transfer-failed", id: itemId });
-        const detail = err instanceof Error && err.message ? err.message : "Could not upload to encrypted queue";
+        const rawDetail =
+          err instanceof Error && err.message ? err.message : "Could not upload to encrypted queue";
+        const detail = /suspended|inactive|quota|403|503/i.test(rawDetail)
+          ? "Offline cloud storage is paused (monthly limit reached). Keep both devices open on the same Wi-Fi for Direct LAN."
+          : rawDetail;
         this.updateFileItem(itemId, {
           status: "failed",
           speedBps: 0,

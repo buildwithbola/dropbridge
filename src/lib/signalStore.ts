@@ -1,4 +1,3 @@
-import { del, list, put } from "@vercel/blob";
 import { Redis } from "@upstash/redis";
 
 export interface PeerDevicePayload {
@@ -82,114 +81,6 @@ function getRedis(): Redis | null {
     globalStore.__DROPBRIDGE_REDIS__ = null;
   }
   return globalStore.__DROPBRIDGE_REDIS__;
-}
-
-function useBlobSignaling(): boolean {
-  return !getRedis() && Boolean(process.env.BLOB_READ_WRITE_TOKEN && process.env.VERCEL === "1");
-}
-
-function blobPrefix(code: string): string {
-  return `signal-v3/${code}/`;
-}
-
-async function fetchBlobJson<T>(url: string): Promise<T | null> {
-  try {
-    const res = await fetch(url, { cache: "no-store" });
-    if (!res.ok) return null;
-    return (await res.json()) as T;
-  } catch {
-    return null;
-  }
-}
-
-interface ParsedRoomBlobs {
-  activePeers: Map<string, { peerId: string; ts: number; url: string; staleUrls: string[] }>;
-  msgsByPeer: Map<string, Array<{ ts: number; url: string }>>;
-  staleUrls: string[];
-}
-
-async function listRoomBlobs(code: string, now: number): Promise<ParsedRoomBlobs> {
-  const { blobs } = await list({ prefix: blobPrefix(code) });
-  const activePeers = new Map<string, { peerId: string; ts: number; url: string; staleUrls: string[] }>();
-  const msgsByPeer = new Map<string, Array<{ ts: number; url: string }>>();
-  const staleUrls: string[] = [];
-
-  for (const b of blobs) {
-    const rel = b.pathname.slice(blobPrefix(code).length);
-    const peerMatch = rel.match(/^peer_(.+)_(\d+)\.json$/);
-    if (peerMatch) {
-      const pid = peerMatch[1];
-      const ts = Number(peerMatch[2] || 0);
-      if (!ts || now - ts > PEER_STALE_MS) {
-        staleUrls.push(b.url);
-        continue;
-      }
-      const prev = activePeers.get(pid);
-      if (!prev) {
-        activePeers.set(pid, { peerId: pid, ts, url: b.url, staleUrls: [] });
-      } else if (ts >= prev.ts) {
-        prev.staleUrls.push(prev.url);
-        prev.ts = ts;
-        prev.url = b.url;
-      } else {
-        prev.staleUrls.push(b.url);
-      }
-      continue;
-    }
-
-    const msgMatch = rel.match(/^msg_(.+)_(\d+)_[a-z0-9]+\.json$/i);
-    if (msgMatch) {
-      const pid = msgMatch[1];
-      const ts = Number(msgMatch[2] || 0);
-      if (!ts || now - ts > 300_000) {
-        staleUrls.push(b.url);
-        continue;
-      }
-      const listForPeer = msgsByPeer.get(pid) || [];
-      listForPeer.push({ ts, url: b.url });
-      msgsByPeer.set(pid, listForPeer);
-    }
-  }
-
-  for (const p of activePeers.values()) {
-    if (p.staleUrls.length > 0) {
-      staleUrls.push(...p.staleUrls);
-      p.staleUrls = [];
-    }
-  }
-
-  return { activePeers, msgsByPeer, staleUrls };
-}
-
-async function writeBlobMessage(
-  code: string,
-  toPeerId: string,
-  now: number,
-  message: Record<string, unknown>
-): Promise<void> {
-  const rand = Math.random().toString(36).slice(2, 8);
-  const path = `${blobPrefix(code)}msg_${toPeerId}_${now}_${rand}.json`;
-  await put(path, JSON.stringify(message), {
-    access: "public",
-    addRandomSuffix: false,
-    allowOverwrite: true,
-    contentType: "application/json",
-    cacheControlMaxAge: 0,
-  });
-}
-
-async function drainBlobMessages(
-  msgs: Array<{ ts: number; url: string }> | undefined,
-  extraDeleteUrls: string[]
-): Promise<Record<string, unknown>[]> {
-  const sorted = (msgs || []).slice().sort((a, b) => a.ts - b.ts);
-  const fetched = await Promise.all(sorted.map((m) => fetchBlobJson<Record<string, unknown>>(m.url)));
-  const messages = fetched.filter((m): m is Record<string, unknown> => Boolean(m));
-  const delUrls = [...sorted.map((m) => m.url), ...extraDeleteUrls];
-  if (delUrls.length > 0) {
-    await del(delUrls).catch(() => {});
-  }
-  return messages;
 }
 
 export function normalizeSignalCode(raw: string): string {
@@ -386,90 +277,6 @@ export async function registerPeerInRoom(params: {
     };
   }
 
-  if (useBlobSignaling()) {
-    const parsed = await listRoomBlobs(code, now);
-    const peerRecords = new Map<string, { rec: StoredPeerRecord; ts: number; url: string }>();
-    const cleanupUrls = [...parsed.staleUrls];
-
-    await Promise.all(
-      Array.from(parsed.activePeers.values()).map(async (entry) => {
-        const rec = await fetchBlobJson<StoredPeerRecord>(entry.url);
-        if (!rec) {
-          cleanupUrls.push(entry.url);
-          return;
-        }
-        if (rec.device?.id === params.device.id && entry.peerId !== params.peerId) {
-          cleanupUrls.push(entry.url);
-          for (const m of parsed.msgsByPeer.get(entry.peerId) || []) {
-            cleanupUrls.push(m.url);
-          }
-          parsed.msgsByPeer.delete(entry.peerId);
-          return;
-        }
-        peerRecords.set(entry.peerId, { rec, ts: entry.ts, url: entry.url });
-      })
-    );
-
-    const wasAlreadyRegistered = peerRecords.has(params.peerId);
-    const otherEntries = Array.from(peerRecords.values()).filter((e) => e.rec.peerId !== params.peerId);
-
-    if (!params.allowCreate && peerRecords.size === 0) {
-      if (cleanupUrls.length > 0) void del(cleanupUrls).catch(() => {});
-      return { status: "not_found", code, displayCode, otherPeer: null, drainedMessages: [] };
-    }
-    if (!wasAlreadyRegistered && peerRecords.size >= 2) {
-      if (cleanupUrls.length > 0) void del(cleanupUrls).catch(() => {});
-      return { status: "full", code, displayCode, otherPeer: null, drainedMessages: [] };
-    }
-
-    const existingSelf = peerRecords.get(params.peerId);
-    if (existingSelf) cleanupUrls.push(existingSelf.url);
-
-    const record: StoredPeerRecord = {
-      peerId: params.peerId,
-      device: params.device,
-      joinedAt: existingSelf?.rec.joinedAt || now,
-    };
-    const other = otherEntries[0] || null;
-    const writeTasks: Promise<unknown>[] = [
-      put(`${blobPrefix(code)}peer_${params.peerId}_${now}.json`, JSON.stringify(record), {
-        access: "public",
-        addRandomSuffix: false,
-        allowOverwrite: true,
-        contentType: "application/json",
-        cacheControlMaxAge: 0,
-      }),
-    ];
-    if (other && !params.silent && !wasAlreadyRegistered) {
-      writeTasks.push(
-        writeBlobMessage(code, other.rec.peerId, now, {
-          type: "peer-joined",
-          peerId: params.peerId,
-          device: params.device,
-        })
-      );
-    }
-
-    const [, drainedMessages] = await Promise.all([
-      Promise.all(writeTasks),
-      drainBlobMessages(parsed.msgsByPeer.get(params.peerId), cleanupUrls),
-    ]);
-
-    return {
-      status: "ok",
-      code,
-      displayCode,
-      otherPeer: other
-        ? {
-            peerId: other.rec.peerId,
-            device: other.rec.device,
-            online: now - other.ts < PEER_ONLINE_MS,
-          }
-        : null,
-      drainedMessages,
-    };
-  }
-
   return withMemLock(code, async () => {
     let room = memRooms.get(code) || null;
     if (room && now - room.lastActivity > ROOM_TTL_SEC * 1000) {
@@ -608,42 +415,6 @@ export async function pollPeerQueue(
     return { registered: true, messages, peerOnline };
   }
 
-  if (useBlobSignaling()) {
-    const parsed = await listRoomBlobs(code, now);
-    const self = parsed.activePeers.get(peerId);
-    if (!self) {
-      if (parsed.staleUrls.length > 0) void del(parsed.staleUrls).catch(() => {});
-      return { registered: false, messages: [], peerOnline: false };
-    }
-
-    let peerOnline = false;
-    for (const [pid, entry] of parsed.activePeers.entries()) {
-      if (pid === peerId) continue;
-      if (now - entry.ts < PEER_ONLINE_MS) {
-        peerOnline = true;
-        break;
-      }
-    }
-
-    const extraDeletes = [...parsed.staleUrls];
-    if (now - self.ts > 12_000) {
-      const prevRec = await fetchBlobJson<StoredPeerRecord>(self.url);
-      if (prevRec) {
-        extraDeletes.push(self.url);
-        await put(`${blobPrefix(code)}peer_${peerId}_${now}.json`, JSON.stringify(prevRec), {
-          access: "public",
-          addRandomSuffix: false,
-          allowOverwrite: true,
-          contentType: "application/json",
-          cacheControlMaxAge: 0,
-        });
-      }
-    }
-
-    const messages = await drainBlobMessages(parsed.msgsByPeer.get(peerId), extraDeletes);
-    return { registered: true, messages, peerOnline };
-  }
-
   return withMemLock(code, async () => {
     const room = memRooms.get(code);
     if (!room || !room.peers.has(peerId)) {
@@ -718,51 +489,6 @@ export async function pushToOtherPeer(
 
     await Promise.all(ops);
     const drainedMessages = await drainRedisQueue(redis, queueKey(code, fromPeerId));
-    return { registered: true, drainedMessages, peerOnline };
-  }
-
-  if (useBlobSignaling()) {
-    const parsed = await listRoomBlobs(code, now);
-    const self = parsed.activePeers.get(fromPeerId);
-    if (!self) {
-      if (parsed.staleUrls.length > 0) void del(parsed.staleUrls).catch(() => {});
-      return { registered: false, drainedMessages: [], peerOnline: false };
-    }
-
-    let otherPeerId: string | null = null;
-    let peerOnline = false;
-    for (const [pid, entry] of parsed.activePeers.entries()) {
-      if (pid === fromPeerId) continue;
-      otherPeerId = pid;
-      peerOnline = now - entry.ts < PEER_ONLINE_MS;
-      break;
-    }
-
-    const extraDeletes = [...parsed.staleUrls];
-    const sideWrites: Promise<unknown>[] = [];
-    if (otherPeerId) {
-      sideWrites.push(writeBlobMessage(code, otherPeerId, now, message));
-    }
-    if (now - self.ts > 12_000) {
-      const prevRec = await fetchBlobJson<StoredPeerRecord>(self.url);
-      if (prevRec) {
-        extraDeletes.push(self.url);
-        sideWrites.push(
-          put(`${blobPrefix(code)}peer_${fromPeerId}_${now}.json`, JSON.stringify(prevRec), {
-            access: "public",
-            addRandomSuffix: false,
-            allowOverwrite: true,
-            contentType: "application/json",
-            cacheControlMaxAge: 0,
-          })
-        );
-      }
-    }
-
-    const [, drainedMessages] = await Promise.all([
-      Promise.all(sideWrites),
-      drainBlobMessages(parsed.msgsByPeer.get(fromPeerId), extraDeletes),
-    ]);
     return { registered: true, drainedMessages, peerOnline };
   }
 
@@ -847,44 +573,6 @@ export async function removePeerFromRoom(codeRaw: string, peerId: string): Promi
     return;
   }
 
-  if (useBlobSignaling()) {
-    const now = Date.now();
-    const parsed = await listRoomBlobs(code, now);
-    const leavingEntry = parsed.activePeers.get(peerId);
-    if (!leavingEntry) return;
-
-    const leavingRec = await fetchBlobJson<StoredPeerRecord>(leavingEntry.url);
-    const deleteUrls = [
-      ...parsed.staleUrls,
-      leavingEntry.url,
-      ...(parsed.msgsByPeer.get(peerId) || []).map((m) => m.url),
-    ];
-
-    const remainingEntries = Array.from(parsed.activePeers.values()).filter((e) => e.peerId !== peerId);
-    const remainingRecs = await Promise.all(
-      remainingEntries.map(async (e) => ({ pid: e.peerId, rec: await fetchBlobJson<StoredPeerRecord>(e.url) }))
-    );
-
-    const sameDeviceStillPresent = Boolean(
-      leavingRec?.device?.id && remainingRecs.some((entry) => entry.rec?.device?.id === leavingRec.device.id)
-    );
-
-    const writeOps: Promise<unknown>[] = [];
-    if (!sameDeviceStillPresent) {
-      for (const { pid } of remainingRecs) {
-        writeOps.push(
-          writeBlobMessage(code, pid, now, {
-            type: "peer-left",
-            peerId,
-            device: leavingRec?.device || null,
-          })
-        );
-      }
-    }
-    await Promise.all([Promise.all(writeOps), del(deleteUrls).catch(() => {})]);
-    return;
-  }
-
   await withMemLock(code, async () => {
     const room = memRooms.get(code);
     if (!room) return;
@@ -928,17 +616,6 @@ export async function notifyRoomInboxUpdated(codeRaw: string, pairId: string): P
           redis.expire(qk, QUEUE_TTL_SEC),
         ]);
       })
-    );
-    return;
-  }
-
-  if (useBlobSignaling()) {
-    const now = Date.now();
-    const parsed = await listRoomBlobs(code, now);
-    await Promise.all(
-      Array.from(parsed.activePeers.keys()).map((pid) =>
-        writeBlobMessage(code, pid, now, { type: "inbox-updated", pairId })
-      )
     );
     return;
   }

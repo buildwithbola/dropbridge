@@ -72,14 +72,21 @@ export async function POST(request: NextRequest) {
   };
 
   if (process.env.BLOB_READ_WRITE_TOKEN) {
-    const pathname = `mailbox/${cleanEnvelope.pairId}/meta_${createdAt}_${cleanEnvelope.dropId}.json`;
-    const stored = await put(pathname, JSON.stringify(cleanEnvelope), {
-      access: "public",
-      addRandomSuffix: false,
-      contentType: "application/json",
-      cacheControlMaxAge: 60,
-    });
-    cleanEnvelope.metaUrl = stored.url;
+    try {
+      const pathname = `mailbox/${cleanEnvelope.pairId}/meta_${createdAt}_${cleanEnvelope.dropId}.json`;
+      const stored = await put(pathname, JSON.stringify(cleanEnvelope), {
+        access: "public",
+        addRandomSuffix: false,
+        contentType: "application/json",
+        cacheControlMaxAge: 60,
+      });
+      cleanEnvelope.metaUrl = stored.url;
+    } catch {
+      return NextResponse.json(
+        { error: "Offline cloud mailbox is currently paused. Keep both devices open on the same Wi-Fi for Direct LAN." },
+        { status: 503 }
+      );
+    }
   } else {
     const dir = getLocalPairDir(cleanEnvelope.pairId);
     await mkdir(dir, { recursive: true });
@@ -189,22 +196,26 @@ export async function DELETE(request: NextRequest) {
   }
 
   if (process.env.BLOB_READ_WRITE_TOKEN) {
-    const urlsToDelete: string[] = [];
-    if (body.metaUrl && body.metaUrl.startsWith("https://")) {
-      urlsToDelete.push(body.metaUrl);
-    } else {
-      const { blobs } = await list({ prefix: `mailbox/${pairId}/meta_` });
-      for (const b of blobs) {
-        if (b.pathname.includes(`_${dropId}.json`)) {
-          urlsToDelete.push(b.url);
+    try {
+      const urlsToDelete: string[] = [];
+      if (body.metaUrl && body.metaUrl.startsWith("https://")) {
+        urlsToDelete.push(body.metaUrl);
+      } else {
+        const { blobs } = await list({ prefix: `mailbox/${pairId}/meta_` });
+        for (const b of blobs) {
+          if (b.pathname.includes(`_${dropId}.json`)) {
+            urlsToDelete.push(b.url);
+          }
         }
       }
-    }
-    if (body.blobUrl && body.blobUrl.startsWith("https://")) {
-      urlsToDelete.push(body.blobUrl);
-    }
-    if (urlsToDelete.length > 0) {
-      await del(urlsToDelete).catch(() => {});
+      if (body.blobUrl && body.blobUrl.startsWith("https://")) {
+        urlsToDelete.push(body.blobUrl);
+      }
+      if (urlsToDelete.length > 0) {
+        await del(urlsToDelete).catch(() => {});
+      }
+    } catch {
+      // ignore if Blob store is unavailable
     }
     return NextResponse.json({ ok: true });
   }
