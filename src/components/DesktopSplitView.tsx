@@ -259,9 +259,9 @@ export function DesktopSplitView({
               <p className="text-xs text-[var(--db-muted)]">
                 {isPairedWorkspace
                   ? snapshot.transportMode === "standby-inbox"
-                    ? "Permanently paired — drop files or links anytime; they land automatically when online."
+                    ? "Permanently paired. Drop files or links anytime; they land automatically when online."
                     : "Drag files, press Ctrl+V, or send links from either device."
-                  : "Works on Android & iOS — over Wi-Fi, hotspot, or 5G."}
+                  : "Works on Android & iOS: over Wi-Fi, hotspot, or 5G."}
               </p>
             </div>
 
@@ -469,7 +469,7 @@ export function DesktopSplitView({
                   Bridge is open and listening
                 </h2>
                 <p className="mt-1.5 max-w-xs text-xs leading-relaxed text-[var(--db-muted)]">
-                  Drop photos, full-HD videos, PDFs, or links on the left—or tap{" "}
+                  Drop photos, full-HD videos, PDFs, or links on the left, or tap{" "}
                   <strong>Send Files</strong> or <strong>Snap</strong> on your phone.
                 </p>
               </div>

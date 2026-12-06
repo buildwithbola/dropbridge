@@ -91,7 +91,7 @@ export async function POST(request: NextRequest) {
     }
 
     const immediateMessages: Record<string, unknown>[] = [...reg.drainedMessages];
-    if (reg.otherPeer && !silent) {
+    if (reg.otherPeer && reg.otherPeer.online && !silent) {
       immediateMessages.push({
         type: "peer-joined",
         peerId: reg.otherPeer.peerId,

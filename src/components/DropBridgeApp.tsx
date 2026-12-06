@@ -139,39 +139,6 @@ export function DropBridgeApp() {
 
   // Register PWA service worker, listen for SW share-intake messages & Desktop File Handlers (launchQueue)
   useEffect(() => {
-    if ("serviceWorker" in navigator) {
-      navigator.serviceWorker.register("/sw.js").catch(() => {});
-      const onSwMessage = (ev: MessageEvent) => {
-        if (ev.data?.type === "dropbridge-share-intake") {
-          void ingestPendingShare();
-        }
-      };
-      navigator.serviceWorker.addEventListener("message", onSwMessage);
-
-      const lq = (window as unknown as { launchQueue?: LaunchQueueLike }).launchQueue;
-      if (lq && typeof lq.setConsumer === "function") {
-        lq.setConsumer(async (launchParams) => {
-          if (!launchParams?.files || launchParams.files.length === 0) return;
-          const resolved = await Promise.all(launchParams.files.map((h) => h.getFile()));
-          const valid = resolved.filter(Boolean);
-          if (valid.length > 0) {
-            pendingShareRef.current.files.push(...valid);
-            flushPendingShares();
-          }
-        });
-      }
-
-      setCanUseFolderAutoSave(
-        typeof window !== "undefined" &&
-          "showDirectoryPicker" in window &&
-          window.isSecureContext
-      );
-
-      return () => {
-        navigator.serviceWorker.removeEventListener("message", onSwMessage);
-      };
-    }
-
     const lq = (window as unknown as { launchQueue?: LaunchQueueLike }).launchQueue;
     if (lq && typeof lq.setConsumer === "function") {
       lq.setConsumer(async (launchParams) => {
@@ -190,6 +157,20 @@ export function DropBridgeApp() {
         "showDirectoryPicker" in window &&
         window.isSecureContext
     );
+
+    if ("serviceWorker" in navigator) {
+      navigator.serviceWorker.register("/sw.js").catch(() => {});
+      const onSwMessage = (ev: MessageEvent) => {
+        if (ev.data?.type === "dropbridge-share-intake") {
+          void ingestPendingShare();
+        }
+      };
+      navigator.serviceWorker.addEventListener("message", onSwMessage);
+
+      return () => {
+        navigator.serviceWorker.removeEventListener("message", onSwMessage);
+      };
+    }
   }, [flushPendingShares, ingestPendingShare]);
 
   // Capture runtime origin, persistent history, trusted devices & LAN IP

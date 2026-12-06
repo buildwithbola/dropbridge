@@ -264,3 +264,198 @@ export async function decryptJson<T>(b64: string, pairSecret: string): Promise<T
   const plain = await decryptBytes(packet, pairSecret);
   return JSON.parse(new TextDecoder().decode(plain)) as T;
 }
+
+const CHUNKED_CRYPTO_VERSION = 0x03;
+const DEFAULT_STREAM_CRYPTO_CHUNK = 4 * 1024 * 1024; // 4 MB chunks keep mobile RAM low (~12 MB)
+
+function createChunkAad(index: number, totalChunks: number): ArrayBuffer {
+  const aad = new ArrayBuffer(8);
+  const view = new DataView(aad);
+  view.setUint32(0, index >>> 0, false);
+  view.setUint32(4, totalChunks >>> 0, false);
+  return aad;
+}
+
+/**
+ * Encrypt an arbitrarily large File/Blob (e.g. 260 MB+ APK) in 4 MB rolling chunks
+ * so mobile browsers never allocate multi-hundred-MB contiguous ArrayBuffers.
+ */
+export async function encryptBlobChunked(
+  file: Blob,
+  pairSecret: string,
+  opts?: {
+    chunkSize?: number;
+    shouldCancel?: () => boolean;
+    onProgress?: (fraction: number) => void;
+  }
+): Promise<{ encryptedBlob: Blob; crc: number }> {
+  const chunkSize = opts?.chunkSize || DEFAULT_STREAM_CRYPTO_CHUNK;
+  const totalChunks = Math.max(1, Math.ceil(file.size / chunkSize));
+  const hasSubtle = typeof globalThis.crypto?.subtle?.encrypt === "function";
+  const mode = hasSubtle ? 0x01 : 0x02;
+
+  const header = new Uint8Array(16);
+  header[0] = CHUNKED_CRYPTO_VERSION;
+  header[1] = mode;
+  const headerView = new DataView(header.buffer);
+  headerView.setUint32(4, totalChunks >>> 0, false);
+  headerView.setUint32(8, Math.floor(file.size / 0x100000000) >>> 0, false);
+  headerView.setUint32(12, file.size >>> 0, false);
+
+  const aesKey = hasSubtle ? await importAesKey(pairSecret) : null;
+  const fallbackKeyBytes = hasSubtle ? null : deriveKeyBytes(pairSecret);
+
+  let accBlob = new Blob([header.buffer as ArrayBuffer], { type: "application/octet-stream" });
+  let crc = 0;
+
+  for (let idx = 0; idx < totalChunks; idx++) {
+    if (opts?.shouldCancel?.()) {
+      throw new DOMException("Encryption cancelled", "AbortError");
+    }
+
+    const start = idx * chunkSize;
+    const end = Math.min(file.size, start + chunkSize);
+    const plainBuf = file.size === 0 ? new ArrayBuffer(0) : await file.slice(start, end).arrayBuffer();
+    const plainBytes = new Uint8Array(plainBuf);
+    crc = updateCrc32(crc, plainBytes);
+
+    const nonce = randomBytes(12);
+    let cipherBytes: Uint8Array;
+
+    if (aesKey) {
+      const ivCopy = new Uint8Array(12);
+      ivCopy.set(nonce);
+      const encrypted = await globalThis.crypto.subtle.encrypt(
+        {
+          name: "AES-GCM",
+          iv: ivCopy.buffer,
+          additionalData: createChunkAad(idx, totalChunks),
+        },
+        aesKey,
+        plainBuf
+      );
+      cipherBytes = new Uint8Array(encrypted);
+    } else {
+      const body = xorSha256Stream(plainBytes, fallbackKeyBytes!, nonce);
+      const chunkCrc = updateCrc32(0, plainBytes);
+      cipherBytes = new Uint8Array(body.byteLength + 4);
+      cipherBytes.set(body, 0);
+      new DataView(cipherBytes.buffer).setUint32(body.byteLength, chunkCrc, false);
+    }
+
+    const recHeader = new Uint8Array(16);
+    new DataView(recHeader.buffer).setUint32(0, cipherBytes.byteLength >>> 0, false);
+    recHeader.set(nonce, 4);
+
+    accBlob = new Blob([accBlob, recHeader.buffer as ArrayBuffer, cipherBytes.buffer as ArrayBuffer], {
+      type: "application/octet-stream",
+    });
+
+    opts?.onProgress?.((idx + 1) / totalChunks);
+    await new Promise((r) => setTimeout(r, 0));
+  }
+
+  return { encryptedBlob: accBlob, crc };
+}
+
+/**
+ * Decrypt a v0x03 chunked Blob back into a File-ready Blob with low memory overhead,
+ * seamlessly falling back to legacy v0x01/v0x02 whole-buffer packets.
+ */
+export async function decryptBlobChunked(
+  encryptedBlob: Blob,
+  pairSecret: string,
+  outputMimeType: string,
+  opts?: {
+    shouldCancel?: () => boolean;
+    onProgress?: (fraction: number) => void;
+  }
+): Promise<{ blob: Blob; crc: number; size: number }> {
+  const mime = outputMimeType || "application/octet-stream";
+  if (encryptedBlob.size < 16) {
+    const legacyPlain = await decryptBytes(new Uint8Array(await encryptedBlob.arrayBuffer()), pairSecret);
+    return {
+      blob: new Blob([legacyPlain.buffer as ArrayBuffer], { type: mime }),
+      crc: updateCrc32(0, legacyPlain),
+      size: legacyPlain.byteLength,
+    };
+  }
+
+  const headBuf = await encryptedBlob.slice(0, 16).arrayBuffer();
+  const head = new Uint8Array(headBuf);
+  if (head[0] !== CHUNKED_CRYPTO_VERSION) {
+    const legacyPlain = await decryptBytes(new Uint8Array(await encryptedBlob.arrayBuffer()), pairSecret);
+    return {
+      blob: new Blob([legacyPlain.buffer as ArrayBuffer], { type: mime }),
+      crc: updateCrc32(0, legacyPlain),
+      size: legacyPlain.byteLength,
+    };
+  }
+
+  const mode = head[1];
+  const headView = new DataView(headBuf);
+  const totalChunks = headView.getUint32(4, false);
+  const aesKey = mode === 0x01 ? await importAesKey(pairSecret) : null;
+  const fallbackKeyBytes = mode === 0x02 ? deriveKeyBytes(pairSecret) : null;
+
+  if (mode === 0x01 && typeof globalThis.crypto?.subtle?.decrypt !== "function") {
+    throw new Error("Web Crypto AES-GCM requires HTTPS");
+  }
+  if (mode !== 0x01 && mode !== 0x02) {
+    throw new Error(`Unsupported chunked crypto mode: ${mode}`);
+  }
+
+  let pos = 16;
+  let crc = 0;
+  let outBlob = new Blob([], { type: mime });
+
+  for (let idx = 0; idx < totalChunks; idx++) {
+    if (opts?.shouldCancel?.()) {
+      throw new DOMException("Decryption cancelled", "AbortError");
+    }
+    if (pos + 16 > encryptedBlob.size) {
+      throw new Error("Encrypted chunk header truncated");
+    }
+    const recHeadBuf = await encryptedBlob.slice(pos, pos + 16).arrayBuffer();
+    const cipherLen = new DataView(recHeadBuf).getUint32(0, false);
+    const nonce = new Uint8Array(recHeadBuf, 4, 12);
+    pos += 16;
+
+    if (pos + cipherLen > encryptedBlob.size) {
+      throw new Error("Encrypted chunk payload truncated");
+    }
+    const cipherBuf = await encryptedBlob.slice(pos, pos + cipherLen).arrayBuffer();
+    pos += cipherLen;
+
+    let plainBuf: ArrayBuffer;
+    if (aesKey) {
+      const ivCopy = new Uint8Array(12);
+      ivCopy.set(nonce);
+      plainBuf = await globalThis.crypto.subtle.decrypt(
+        {
+          name: "AES-GCM",
+          iv: ivCopy.buffer,
+          additionalData: createChunkAad(idx, totalChunks),
+        },
+        aesKey,
+        cipherBuf
+      );
+    } else {
+      if (cipherLen < 4) throw new Error("Fallback chunk truncated");
+      const cipherArr = new Uint8Array(cipherBuf, 0, cipherLen - 4);
+      const expectedCrc = new DataView(cipherBuf).getUint32(cipherLen - 4, false);
+      const plainBytes = xorSha256Stream(cipherArr, fallbackKeyBytes!, nonce);
+      if (updateCrc32(0, plainBytes) !== expectedCrc) {
+        throw new Error("Encrypted chunk integrity check failed");
+      }
+      plainBuf = plainBytes.buffer as ArrayBuffer;
+    }
+
+    crc = updateCrc32(crc, new Uint8Array(plainBuf));
+    outBlob = new Blob([outBlob, plainBuf], { type: mime });
+    opts?.onProgress?.((idx + 1) / totalChunks);
+    await new Promise((r) => setTimeout(r, 0));
+  }
+
+  return { blob: outBlob, crc, size: outBlob.size };
+}

@@ -5,7 +5,7 @@ function combineSharedText(parts: Array<string | null | undefined>): string {
     .map((v) => String(v || "").trim())
     .filter(Boolean)
     .filter((v, idx, arr) => arr.indexOf(v) === idx)
-    .join(" — ")
+    .join(" - ")
     .slice(0, 2000);
 }
 

@@ -1,5 +1,5 @@
 import { upload as uploadToVercelBlob } from "@vercel/blob/client";
-import { decryptBytes, decryptJson, encryptBytes, encryptJson } from "./cryptoBox";
+import { decryptBlobChunked, decryptBytes, decryptJson, encryptBlobChunked, encryptBytes, encryptJson } from "./cryptoBox";
 import { soundEngine } from "./soundEngine";
 import {
   clearAllTrustedDevices,
@@ -224,10 +224,12 @@ export class DropBridgeEngine {
   private pendingIntent: { action: "create" | "join"; code?: string } | null = null;
 
   private incomingBuffers = new Map<string, IncomingBuffer>();
+  private abortControllers = new Map<string, AbortController>();
   private outgoingQueue: OutgoingJob[] = [];
   private activeOutgoingJob: OutgoingJob | null = null;
   private isSendingLoopActive = false;
   private isSyncingInbox = false;
+  private lastStandbyLiveProbeAt = 0;
   private processedDropIds = new Set<string>();
   private bootProbePending = false;
   private bootProbeTimer: ReturnType<typeof setTimeout> | null = null;
@@ -363,6 +365,10 @@ export class DropBridgeEngine {
   public destroy(): void {
     this.destroyed = true;
     this.clearTimers();
+    for (const ac of this.abortControllers.values()) {
+      ac.abort();
+    }
+    this.abortControllers.clear();
     if (this.lifecycleCleanup) {
       this.lifecycleCleanup();
       this.lifecycleCleanup = null;
@@ -594,9 +600,17 @@ export class DropBridgeEngine {
     if (this.activeOutgoingJob && this.activeOutgoingJob.itemId === itemId) {
       this.activeOutgoingJob.cancelled = true;
     }
+    const controller = this.abortControllers.get(itemId);
+    if (controller) {
+      controller.abort();
+      this.abortControllers.delete(itemId);
+    }
+    this.incomingBuffers.delete(itemId);
     this.outgoingQueue = this.outgoingQueue.filter((j) => j.itemId !== itemId);
     if (this.isLivePeerReady()) {
       this.sendControl({ type: "file-cancel", id: itemId });
+    } else if (this.state.roomCode && this.signalingMode === "http") {
+      this.sendRelayNotice({ type: "cloud-transfer-cancel", id: itemId });
     }
     this.updateFileItem(itemId, { status: "cancelled", speedBps: 0, etaSeconds: null });
   }
@@ -1304,6 +1318,17 @@ export class DropBridgeEngine {
 
   private handleConfirmedPeerLeft(): void {
     this.remoteSignalPeerId = null;
+    for (const [id, buf] of this.incomingBuffers.entries()) {
+      if (buf.bytesReceived < buf.size) {
+        this.updateFileItem(id, {
+          status: "failed",
+          speedBps: 0,
+          etaSeconds: null,
+          error: "Peer disconnected mid-transfer",
+        });
+      }
+    }
+    this.incomingBuffers.clear();
     this.closePeerConnection();
     this.useRelayFallback = false;
     this.releaseWakeLock();
@@ -1940,18 +1965,56 @@ export class DropBridgeEngine {
     }
   }
 
+  private sendRelayNotice(payload: Record<string, unknown>): void {
+    if (this.dc && this.dc.readyState === "open") {
+      this.sendControl(payload);
+    } else if (this.state.roomCode) {
+      this.sendSignal({ type: "relay-json", payload });
+    }
+  }
+
   private async uploadEncryptedOfflineFile(job: OutgoingJob, bond: TrustedDevice): Promise<void> {
     const { file, itemId } = job;
     const startedAt = performance.now();
-    this.updateFileItem(itemId, { status: "transferring", progress: 8, deliveryMode: "queued" });
+    const controller = new AbortController();
+    this.abortControllers.set(itemId, controller);
+    this.updateFileItem(itemId, { status: "transferring", progress: 2, deliveryMode: "queued" });
 
     try {
-      const rawBuf = await file.arrayBuffer();
-      const plain = new Uint8Array(rawBuf);
-      const crc = updateCrc32(0, plain);
+      const previewMeta = await encryptJson(
+        {
+          name: file.name,
+          mimeType: file.type || "application/octet-stream",
+          size: file.size,
+        },
+        bond.pairSecret
+      );
+      if (this.state.roomCode) {
+        this.sendRelayNotice({
+          type: "cloud-transfer-start",
+          id: itemId,
+          size: file.size,
+          createdAt: Date.now(),
+          encryptedMeta: previewMeta,
+        });
+      }
 
-      this.updateFileItem(itemId, { progress: 22 });
-      const encrypted = await encryptBytes(plain, bond.pairSecret);
+      const { encryptedBlob, crc } = await encryptBlobChunked(file, bond.pairSecret, {
+        shouldCancel: () => job.cancelled || controller.signal.aborted || this.destroyed,
+        onProgress: (frac) => {
+          const pct = Math.min(15, Math.max(2, Math.round(2 + frac * 13)));
+          this.updateFileItem(itemId, {
+            status: "transferring",
+            progress: pct,
+            deliveryMode: "queued",
+          });
+        },
+      });
+
+      if (job.cancelled || controller.signal.aborted) {
+        throw new DOMException("Upload cancelled", "AbortError");
+      }
+
       const encryptedMeta = await encryptJson(
         {
           name: file.name,
@@ -1962,11 +2025,8 @@ export class DropBridgeEngine {
         bond.pairSecret
       );
 
-      const encryptedBlob = new Blob([encrypted.buffer as ArrayBuffer], {
-        type: "application/octet-stream",
-      });
-
       let lastUploadUiTick = 0;
+      let lastRelayTick = 0;
       let uploadedBlobUrl = "";
       try {
         const result = await uploadToVercelBlob(
@@ -1976,12 +2036,13 @@ export class DropBridgeEngine {
             access: "public",
             handleUploadUrl: "/api/inbox/upload",
             contentType: "application/octet-stream",
-            multipart: file.size > 5 * 1024 * 1024,
+            multipart: encryptedBlob.size > 5 * 1024 * 1024,
+            abortSignal: controller.signal,
             onUploadProgress: ({ percentage }) => {
               const now = performance.now();
               if (now - lastUploadUiTick < 90 && percentage < 100) return;
               lastUploadUiTick = now;
-              const mapped = Math.min(95, Math.max(25, Math.round(25 + percentage * 0.7)));
+              const mapped = Math.min(96, Math.max(16, Math.round(16 + percentage * 0.8)));
               const elapsedSec = Math.max(0.05, (now - startedAt) / 1000);
               const bytesSent = Math.round((percentage / 100) * file.size);
               const speedBps = bytesSent / elapsedSec;
@@ -1994,17 +2055,42 @@ export class DropBridgeEngine {
                 etaSeconds: speedBps > 0 ? remaining / speedBps : null,
                 deliveryMode: "queued",
               });
+
+              if (this.state.roomCode && now - lastRelayTick >= 1400 && percentage < 100) {
+                lastRelayTick = now;
+                this.sendRelayNotice({
+                  type: "cloud-transfer-progress",
+                  id: itemId,
+                  progress: Math.min(50, Math.max(5, Math.round(5 + percentage * 0.45))),
+                  bytesTransferred: bytesSent,
+                  speedBps,
+                });
+              }
             },
           }
         );
         uploadedBlobUrl = result.url;
-      } catch {
+      } catch (uploadErr) {
+        if (
+          job.cancelled ||
+          controller.signal.aborted ||
+          (uploadErr instanceof DOMException && uploadErr.name === "AbortError")
+        ) {
+          throw new DOMException("Upload cancelled", "AbortError");
+        }
+        const canUseLocalServerFallback =
+          (typeof window !== "undefined" && isPrivateOrLocalHost(window.location.hostname)) ||
+          encryptedBlob.size <= 4 * 1024 * 1024;
+        if (!canUseLocalServerFallback) {
+          throw uploadErr;
+        }
         const putRes = await fetch(
           `/api/inbox/upload?pairId=${encodeURIComponent(bond.pairId)}&dropId=${encodeURIComponent(itemId)}`,
           {
             method: "PUT",
             headers: { "Content-Type": "application/octet-stream" },
             body: encryptedBlob,
+            signal: controller.signal,
           }
         );
         if (!putRes.ok) throw new Error("Offline upload failed");
@@ -2012,9 +2098,14 @@ export class DropBridgeEngine {
         uploadedBlobUrl = putData.url;
       }
 
+      if (job.cancelled || controller.signal.aborted) {
+        throw new DOMException("Upload cancelled", "AbortError");
+      }
+
       const regRes = await fetch("/api/inbox", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        signal: controller.signal,
         body: JSON.stringify({
           dropId: itemId,
           pairId: bond.pairId,
@@ -2031,6 +2122,8 @@ export class DropBridgeEngine {
       if (!regRes.ok) throw new Error("Inbox registration failed");
       if (this.isLivePeerReady()) {
         this.sendControl({ type: "sync-inbox", pairId: bond.pairId });
+      } else if (this.state.roomCode) {
+        this.sendRelayNotice({ type: "sync-inbox", pairId: bond.pairId });
       }
 
       const elapsedSec = Math.max(0.02, (performance.now() - startedAt) / 1000);
@@ -2046,13 +2139,30 @@ export class DropBridgeEngine {
         deliveryMode: "queued",
       });
       soundEngine.playTransferComplete();
-    } catch {
-      this.updateFileItem(itemId, {
-        status: "failed",
-        speedBps: 0,
-        etaSeconds: null,
-        error: "Could not upload to encrypted offline queue",
-      });
+    } catch (err) {
+      if (
+        job.cancelled ||
+        controller.signal.aborted ||
+        (err instanceof DOMException && err.name === "AbortError")
+      ) {
+        this.sendRelayNotice({ type: "cloud-transfer-cancel", id: itemId });
+        this.updateFileItem(itemId, {
+          status: "cancelled",
+          speedBps: 0,
+          etaSeconds: null,
+        });
+      } else {
+        this.sendRelayNotice({ type: "cloud-transfer-failed", id: itemId });
+        const detail = err instanceof Error && err.message ? err.message : "Could not upload to encrypted queue";
+        this.updateFileItem(itemId, {
+          status: "failed",
+          speedBps: 0,
+          etaSeconds: null,
+          error: detail,
+        });
+      }
+    } finally {
+      this.abortControllers.delete(itemId);
     }
   }
 
@@ -2134,75 +2244,104 @@ export class DropBridgeEngine {
               continue;
             }
 
-            let cipherBytes: Uint8Array;
+            const dlController = new AbortController();
+            this.abortControllers.set(drop.dropId, dlController);
+            let cipherBlob: Blob;
             const totalEncryptedBytes = Number(binRes.headers.get("content-length") || 0) || expectedSize + 64;
             const reader = binRes.body?.getReader();
-            if (reader) {
-              const chunks: Uint8Array[] = [];
-              let receivedBytes = 0;
-              let lastUiTick = 0;
-              while (true) {
-                const { done, value } = await reader.read();
-                if (done) break;
-                if (value && value.byteLength > 0) {
-                  chunks.push(value);
-                  receivedBytes += value.byteLength;
-                  const now = performance.now();
-                  if (now - lastUiTick >= 90) {
-                    lastUiTick = now;
-                    const elapsedSec = Math.max(0.02, (now - dlStartedAt) / 1000);
-                    const speedBps = receivedBytes / elapsedSec;
-                    const pct = totalEncryptedBytes > 0 ? Math.min(95, Math.round((receivedBytes / totalEncryptedBytes) * 100)) : 50;
-                    const rem = Math.max(0, totalEncryptedBytes - receivedBytes);
+            try {
+              if (reader) {
+                cipherBlob = new Blob([], { type: "application/octet-stream" });
+                let batchParts: BlobPart[] = [];
+                let receivedBytes = 0;
+                let lastUiTick = 0;
+                while (true) {
+                  if (dlController.signal.aborted || this.destroyed) {
+                    await reader.cancel().catch(() => {});
+                    throw new DOMException("Download cancelled", "AbortError");
+                  }
+                  const { done, value } = await reader.read();
+                  if (done) break;
+                  if (value && value.byteLength > 0) {
+                    const partCopy = value.slice();
+                    batchParts.push(partCopy.buffer as ArrayBuffer);
+                    receivedBytes += value.byteLength;
+                    if (batchParts.length >= 64) {
+                      cipherBlob = new Blob([cipherBlob, ...batchParts], { type: "application/octet-stream" });
+                      batchParts = [];
+                    }
+                    const now = performance.now();
+                    if (now - lastUiTick >= 90) {
+                      lastUiTick = now;
+                      const elapsedSec = Math.max(0.02, (now - dlStartedAt) / 1000);
+                      const speedBps = receivedBytes / elapsedSec;
+                      const pct =
+                        totalEncryptedBytes > 0
+                          ? Math.min(92, Math.max(50, Math.round(50 + (receivedBytes / totalEncryptedBytes) * 42)))
+                          : 70;
+                      const rem = Math.max(0, totalEncryptedBytes - receivedBytes);
+                      this.updateFileItem(drop.dropId, {
+                        status: "transferring",
+                        progress: pct,
+                        bytesTransferred: Math.min(expectedSize || receivedBytes, receivedBytes),
+                        speedBps,
+                        etaSeconds: speedBps > 0 ? rem / speedBps : null,
+                        deliveryMode: "inbox",
+                      });
+                    }
+                  }
+                }
+                if (batchParts.length > 0) {
+                  cipherBlob = new Blob([cipherBlob, ...batchParts], { type: "application/octet-stream" });
+                }
+              } else {
+                cipherBlob = await binRes.blob();
+              }
+
+              const decrypted = await decryptBlobChunked(
+                cipherBlob,
+                bond.pairSecret,
+                meta.mimeType || "application/octet-stream",
+                {
+                  shouldCancel: () => dlController.signal.aborted || this.destroyed,
+                  onProgress: (frac) => {
+                    const pct = Math.min(99, Math.max(92, Math.round(92 + frac * 7)));
                     this.updateFileItem(drop.dropId, {
                       status: "transferring",
                       progress: pct,
-                      bytesTransferred: Math.min(expectedSize || receivedBytes, receivedBytes),
-                      speedBps,
-                      etaSeconds: speedBps > 0 ? rem / speedBps : null,
                       deliveryMode: "inbox",
                     });
-                  }
+                  },
                 }
+              );
+
+              const verified = typeof meta.crc === "number" ? decrypted.crc === meta.crc : true;
+              const finalSize = meta.size || decrypted.size;
+              const elapsedSec = Math.max(0.02, (performance.now() - dlStartedAt) / 1000);
+              const finalSpeedBps = finalSize > 0 ? Math.round(finalSize / elapsedSec) : 0;
+              const blobUrl = URL.createObjectURL(decrypted.blob);
+
+              this.updateFileItem(drop.dropId, {
+                status: "completed",
+                progress: 100,
+                bytesTransferred: finalSize,
+                speedBps: finalSpeedBps,
+                etaSeconds: null,
+                blob: decrypted.blob,
+                blobUrl,
+                verified,
+                deliveryMode: "inbox",
+              });
+              const completed = this.state.items.find(
+                (i): i is FileTransferItem => i.kind === "file" && i.id === drop.dropId
+              );
+              if (completed && this.incomingCompleteCallback) {
+                this.incomingCompleteCallback(completed);
               }
-              cipherBytes = new Uint8Array(receivedBytes);
-              let pos = 0;
-              for (const chunk of chunks) {
-                cipherBytes.set(chunk, pos);
-                pos += chunk.byteLength;
-              }
-            } else {
-              cipherBytes = new Uint8Array(await binRes.arrayBuffer());
+              soundEngine.playTransferComplete();
+            } finally {
+              this.abortControllers.delete(drop.dropId);
             }
-
-            const plain = await decryptBytes(cipherBytes, bond.pairSecret);
-            const verified = typeof meta.crc === "number" ? updateCrc32(0, plain) === meta.crc : true;
-            const elapsedSec = Math.max(0.02, (performance.now() - dlStartedAt) / 1000);
-            const finalSpeedBps = (meta.size || plain.byteLength) > 0 ? Math.round((meta.size || plain.byteLength) / elapsedSec) : 0;
-
-            const blob = new Blob([plain.buffer as ArrayBuffer], {
-              type: meta.mimeType || "application/octet-stream",
-            });
-            const blobUrl = URL.createObjectURL(blob);
-
-            this.updateFileItem(drop.dropId, {
-              status: "completed",
-              progress: 100,
-              bytesTransferred: meta.size || plain.byteLength,
-              speedBps: finalSpeedBps,
-              etaSeconds: null,
-              blob,
-              blobUrl,
-              verified,
-              deliveryMode: "inbox",
-            });
-            const completed = this.state.items.find(
-              (i): i is FileTransferItem => i.kind === "file" && i.id === drop.dropId
-            );
-            if (completed && this.incomingCompleteCallback) {
-              this.incomingCompleteCallback(completed);
-            }
-            soundEngine.playTransferComplete();
           }
 
           await fetch("/api/inbox", {
@@ -2241,6 +2380,89 @@ export class DropBridgeEngine {
         if (this.activeBond) {
           void this.syncOfflineInbox();
         }
+        break;
+      }
+
+      case "cloud-transfer-start": {
+        const id = String(msg.id || "");
+        const encryptedMeta = String(msg.encryptedMeta || "");
+        const fallbackSize = Number(msg.size || 0);
+        const createdAt = Number(msg.createdAt || Date.now());
+        const secret = this.activeBond?.pairSecret;
+        if (!id || !encryptedMeta || !secret) break;
+
+        void decryptJson<{ name?: string; mimeType?: string; size?: number }>(encryptedMeta, secret)
+          .then((meta) => {
+            if (this.destroyed || this.state.items.some((i) => i.id === id)) return;
+            const name = String(meta.name || "Untitled");
+            const mimeType = String(meta.mimeType || "application/octet-stream");
+            const size = Number(meta.size || fallbackSize || 0);
+            const item: FileTransferItem = {
+              kind: "file",
+              id,
+              name,
+              size,
+              mimeType,
+              direction: "incoming",
+              status: "transferring",
+              progress: 2,
+              bytesTransferred: 0,
+              speedBps: 0,
+              etaSeconds: null,
+              createdAt,
+              previewType: getPreviewType(mimeType, name),
+              deliveryMode: "inbox",
+            };
+            this.emit({ items: [item, ...this.state.items] });
+            this.acquireWakeLock();
+          })
+          .catch(() => {});
+        break;
+      }
+
+      case "cloud-transfer-progress": {
+        const id = String(msg.id || "");
+        if (!id) break;
+        const existing = this.state.items.find((i): i is FileTransferItem => i.kind === "file" && i.id === id);
+        if (!existing || existing.status !== "transferring") break;
+        const progress = Math.min(50, Math.max(existing.progress, Number(msg.progress || 0)));
+        const bytesTransferred = Number(msg.bytesTransferred || existing.bytesTransferred || 0);
+        const speedBps = Number(msg.speedBps || existing.speedBps || 0);
+        const remaining = Math.max(0, existing.size - bytesTransferred);
+        this.updateFileItem(id, {
+          status: "transferring",
+          progress,
+          bytesTransferred,
+          speedBps,
+          etaSeconds: speedBps > 0 ? remaining / speedBps : null,
+          deliveryMode: "inbox",
+        });
+        break;
+      }
+
+      case "cloud-transfer-cancel": {
+        const id = String(msg.id || "");
+        if (!id) break;
+        const controller = this.abortControllers.get(id);
+        if (controller) {
+          controller.abort();
+          this.abortControllers.delete(id);
+        }
+        this.updateFileItem(id, { status: "cancelled", speedBps: 0, etaSeconds: null });
+        this.maybeReleaseWakeLock();
+        break;
+      }
+
+      case "cloud-transfer-failed": {
+        const id = String(msg.id || "");
+        if (!id) break;
+        this.updateFileItem(id, {
+          status: "failed",
+          speedBps: 0,
+          etaSeconds: null,
+          error: "Sender upload interrupted",
+        });
+        this.maybeReleaseWakeLock();
         break;
       }
 
@@ -2474,6 +2696,52 @@ export class DropBridgeEngine {
         } else if (this.isLivePeerReady()) {
           await this.streamSingleFile(job);
         } else if (this.activeBond && this.state.transportMode === "standby-inbox") {
+          // If phone looks offline in standby but file > 2 MB over HTTP signaling, check once if PC is actually online
+          if (
+            this.signalingMode === "http" &&
+            this.state.roomCode &&
+            job.file.size > 2 * 1024 * 1024 &&
+            Date.now() - this.lastStandbyLiveProbeAt > 8000
+          ) {
+            this.lastStandbyLiveProbeAt = Date.now();
+            try {
+              const probeRes = await fetch("/api/signal", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  action: "reannounce-peer",
+                  room: this.state.roomCode,
+                  peerId: this.httpPeerId,
+                  device: this.state.localDevice,
+                  silent: false,
+                }),
+              });
+              if (probeRes.ok) {
+                const probeData = (await probeRes.json()) as {
+                  peerOnline?: boolean;
+                  messages?: Record<string, unknown>[];
+                };
+                if (Array.isArray(probeData.messages)) {
+                  for (const msg of probeData.messages) {
+                    await this.handleSignalingMessage(msg);
+                  }
+                }
+                if (probeData.peerOnline && !this.isLivePeerReady()) {
+                  this.bootProbePending = true;
+                  if (this.bootProbeTimer) clearTimeout(this.bootProbeTimer);
+                  this.bootProbeTimer = setTimeout(() => {
+                    this.bootProbePending = false;
+                    this.bootProbeTimer = null;
+                    this.drainOutgoingQueue();
+                  }, 5000);
+                  this.outgoingQueue.unshift(job);
+                  break;
+                }
+              }
+            } catch {
+              // proceed to offline encrypted queue below
+            }
+          }
           await this.uploadEncryptedOfflineFile(job, this.activeBond);
         } else {
           this.outgoingQueue.unshift(job);

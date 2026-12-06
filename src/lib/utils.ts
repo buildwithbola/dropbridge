@@ -115,6 +115,20 @@ export async function downloadFilesAsZip(files: FileTransferItem[]): Promise<voi
   const ready = files.filter((f) => f.blob && f.status === "completed");
   if (ready.length === 0) return;
 
+  const totalBytes = ready.reduce((sum, item) => sum + (item.blob?.size || item.size || 0), 0);
+  // Avoid allocating >300 MB into a single synchronous JS zip archive (download one by one instead)
+  if (totalBytes > 300 * 1024 * 1024) {
+    for (let i = 0; i < ready.length; i++) {
+      const item = ready[i];
+      if (!item.blob) continue;
+      downloadBlob(item.blob, item.name);
+      if (i < ready.length - 1) {
+        await new Promise((r) => setTimeout(r, 250));
+      }
+    }
+    return;
+  }
+
   const archive: Record<string, Uint8Array> = {};
   const usedNames = new Set<string>();
 
@@ -137,9 +151,13 @@ export async function downloadFilesAsZip(files: FileTransferItem[]): Promise<voi
   }
 
   const zipped = zipSync(archive, { level: 0 });
-  const zipBuffer = new ArrayBuffer(zipped.byteLength);
-  new Uint8Array(zipBuffer).set(zipped);
-  const blob = new Blob([zipBuffer], { type: "application/zip" });
+  const zipPart =
+    zipped.byteOffset === 0 &&
+    zipped.byteLength === zipped.buffer.byteLength &&
+    zipped.buffer instanceof ArrayBuffer
+      ? zipped.buffer
+      : zipped.slice().buffer;
+  const blob = new Blob([zipPart], { type: "application/zip" });
   const stamp = new Date().toISOString().slice(0, 10);
   downloadBlob(blob, `DropBridge-Bundle-${stamp}.zip`);
 }

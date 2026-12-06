@@ -466,7 +466,7 @@ export function MobilePocketView({
                 </p>
                 <p className="mt-1 max-w-[240px] text-xs text-[var(--db-muted)]">
                   Drop a file on {snapshot.remotePeer?.name || "your laptop"} or tap{" "}
-                  <strong>Send Files</strong> above — everything streams live with 1-tap Save.
+                  <strong>Send Files</strong> above. Everything streams live with 1-tap Save.
                 </p>
               </div>
             ) : (

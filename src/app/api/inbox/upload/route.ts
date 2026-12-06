@@ -47,6 +47,8 @@ export async function POST(request: NextRequest) {
         return {
           maximumSizeInBytes: 500 * 1024 * 1024,
           addRandomSuffix: false,
+          allowOverwrite: true,
+          validUntil: Date.now() + 2 * 60 * 60 * 1000, // 2 hours for large 260MB+ mobile uploads
           allowedContentTypes: ["application/octet-stream"],
         };
       },
