@@ -31,6 +31,7 @@ import {
 const SAFE_CHUNK_SIZE = 64 * 1024; // 64KB fallback for Relay & older Safari SCTP
 const FAST_CHUNK_SIZE = 128 * 1024; // 128KB for standard Direct LAN WebRTC SCTP
 const ULTRA_CHUNK_SIZE = 240 * 1024; // 240KB when WebRTC SCTP allows >= 256KB messages
+const RELAY_HTTP_CHUNK_SIZE = 256 * 1024; // 256KB chunks for live HTTP Relay E2EE (zero Blob quota)
 const READ_WINDOW_SIZE = 4 * 1024 * 1024; // 4MB read-ahead window to keep Wi-Fi saturated
 const BUFFER_HIGH_WATER = 1024 * 1024; // 1MB sweet-spot SCTP send water mark (avoids UDP saturation)
 const BUFFER_LOW_WATER = 256 * 1024; // 256KB resume threshold
@@ -896,7 +897,7 @@ export class DropBridgeEngine {
       return 3000; // Keep open-DC peer discoverable within <=3s for fresh Share-Sheet launches
     }
     if (this.useRelayFallback) {
-      return 280;
+      return this.incomingBuffers.size > 0 || this.activeOutgoingJob !== null ? 140 : 280;
     }
     if (this.state.connectionState === "handshaking" || this.state.connectionState === "joining") {
       return 320;
@@ -1857,6 +1858,9 @@ export class DropBridgeEngine {
         return FAST_CHUNK_SIZE;
       }
     }
+    if (this.useRelayFallback && this.signalingMode === "http") {
+      return RELAY_HTTP_CHUNK_SIZE;
+    }
     return SAFE_CHUNK_SIZE;
   }
 
@@ -2691,10 +2695,7 @@ export class DropBridgeEngine {
         if (!job || job.cancelled) continue;
         this.activeOutgoingJob = job;
 
-        const isDcOpen = Boolean(this.dc && this.dc.readyState === "open");
-        if (!isDcOpen && this.useRelayFallback && this.signalingMode === "http" && this.activeBond && job.file.size > 512 * 1024) {
-          await this.uploadEncryptedOfflineFile(job, this.activeBond);
-        } else if (this.isLivePeerReady()) {
+        if (this.isLivePeerReady()) {
           await this.streamSingleFile(job);
         } else if (this.activeBond && this.state.transportMode === "standby-inbox") {
           // If phone looks offline in standby but file > 2 MB over HTTP signaling, check once if PC is actually online
@@ -2788,12 +2789,6 @@ export class DropBridgeEngine {
           return;
         }
         this.outgoingQueue.unshift(job);
-        return;
-      }
-
-      const isDcOpen = Boolean(this.dc && this.dc.readyState === "open");
-      if (!isDcOpen && this.useRelayFallback && this.signalingMode === "http" && this.activeBond && job.offset === 0 && file.size > 512 * 1024) {
-        await this.uploadEncryptedOfflineFile(job, this.activeBond);
         return;
       }
 
