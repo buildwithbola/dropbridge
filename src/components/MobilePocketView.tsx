@@ -245,7 +245,10 @@ export function MobilePocketView({
                 </div>
                 <p className="mt-0.5 truncate text-[11px] text-white/75">
                   {activeTransfer
-                    ? `${activeTransfer.name} · ${formatSpeed(activeTransfer.speedBps)}`
+                    ? snapshot.transportMode === "encrypted-relay" &&
+                      activeTransfer.size >= 250 * 1024 * 1024
+                      ? `${activeTransfer.name} · ${formatSpeed(activeTransfer.speedBps)} (Use same Wi-Fi for faster speed)`
+                      : `${activeTransfer.name} · ${formatSpeed(activeTransfer.speedBps)}`
                     : snapshot.transportMode === "standby-inbox"
                     ? `${snapshot.remotePeer?.name || "Laptop"} is away · Encrypted queue delivers when opened`
                     : snapshot.connectionState !== "connected"

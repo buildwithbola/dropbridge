@@ -28,13 +28,18 @@ import {
   updateCrc32,
 } from "./utils";
 
-const SAFE_CHUNK_SIZE = 64 * 1024; // 64KB fallback for Relay & older Safari SCTP
-const FAST_CHUNK_SIZE = 128 * 1024; // 128KB for standard Direct LAN WebRTC SCTP
-const ULTRA_CHUNK_SIZE = 240 * 1024; // 240KB when WebRTC SCTP allows >= 256KB messages
-const RELAY_HTTP_CHUNK_SIZE = 256 * 1024; // 256KB chunks for live HTTP Relay E2EE (zero Blob quota)
+const SAFE_CHUNK_SIZE = 32 * 1024; // 32KB fallback for Relay & older Safari SCTP
+const FAST_CHUNK_SIZE = 64 * 1024; // 64KB avoids UDP socket drops and SCTP cwnd collapse on Wi-Fi/LAN
+const ULTRA_CHUNK_SIZE = 64 * 1024; // 64KB cap prevents Chromium dcSctp send-queue OperationError
+const RELAY_HTTP_CHUNK_SIZE = 768 * 1024; // 768KB chunks for live HTTP Relay E2EE (~1MB Base64, under 4.5MB limit)
+const RELAY_MAX_CONCURRENT_POSTS = 3; // Pipeline 3 concurrent relay-bin POSTs to hide HTTP RTT on large files
 const READ_WINDOW_SIZE = 4 * 1024 * 1024; // 4MB read-ahead window to keep Wi-Fi saturated
-const BUFFER_HIGH_WATER = 1024 * 1024; // 1MB sweet-spot SCTP send water mark (avoids UDP saturation)
-const BUFFER_LOW_WATER = 256 * 1024; // 256KB resume threshold
+const BUFFER_HIGH_WATER = 512 * 1024; // 512KB SCTP high-water mark avoids bufferbloat and cwnd collapse
+const BUFFER_LOW_WATER = 128 * 1024; // 128KB SCTP resume threshold
+const INCOMING_BLOB_FLUSH_BYTES = 16 * 1024 * 1024; // Flush received chunks into an off-heap Blob every 16MB
+const LARGE_FILE_WEBRTC_CRC_SKIP_BYTES = 50 * 1024 * 1024; // Skip JS CRC32 above 50MB over WebRTC (DTLS+SCTP verify wire)
+const BINARY_FRAME_MAGIC_0 = 0xdb;
+const BINARY_FRAME_MAGIC_1 = 0x01;
 const WEBRTC_FALLBACK_TIMEOUT_MS = 10_000;
 const ICE_DISCONNECT_GRACE_MS = 4500;
 const DC_HEARTBEAT_INTERVAL_MS = 2500;
@@ -51,13 +56,16 @@ interface IncomingBuffer {
   size: number;
   mimeType: string;
   chunksBySeq: Map<number, ArrayBuffer>;
+  flushedBlob: Blob;
+  pendingFlushParts: BlobPart[];
+  pendingFlushBytes: number;
   bytesReceived: number;
   startedAt: number;
   lastUiTick: number;
   lastAckTick: number;
   nextExpectedSeq: number;
   runningCrc: number;
-  inOrder: boolean;
+  skipJsCrc: boolean;
 }
 
 interface OutgoingJob {
@@ -66,6 +74,7 @@ interface OutgoingJob {
   offset: number;
   seq: number;
   crc: number;
+  skipJsCrc?: boolean;
   cancelled: boolean;
 }
 
@@ -130,28 +139,53 @@ function resolveSignalingUrl(): string {
   return `${proto}//${host}:${port}`;
 }
 
-function encodeBinaryChunk(meta: { id: string; seq: number; offset: number }, payload: Uint8Array): ArrayBuffer {
-  const metaBytes = TEXT_ENCODER.encode(JSON.stringify(meta));
-  const out = new Uint8Array(4 + metaBytes.byteLength + payload.byteLength);
+function encodeBinaryChunk(
+  itemIdBytes: Uint8Array,
+  seq: number,
+  payload: Uint8Array
+): ArrayBuffer {
+  const idLen = Math.min(255, itemIdBytes.byteLength);
+  const headerLen = 8 + idLen;
+  const out = new Uint8Array(headerLen + payload.byteLength);
   const view = new DataView(out.buffer);
-  view.setUint32(0, metaBytes.byteLength, false);
-  out.set(metaBytes, 4);
-  out.set(payload, 4 + metaBytes.byteLength);
+  view.setUint8(0, BINARY_FRAME_MAGIC_0);
+  view.setUint8(1, BINARY_FRAME_MAGIC_1);
+  view.setUint8(2, idLen);
+  view.setUint8(3, 0);
+  view.setUint32(4, seq, false);
+  out.set(itemIdBytes.subarray(0, idLen), 8);
+  out.set(payload, headerLen);
   return out.buffer;
 }
 
 function decodeBinaryChunk(buffer: ArrayBuffer): {
-  meta: { id: string; seq: number; offset: number };
+  meta: { id: string; seq: number };
   payloadBuffer: ArrayBuffer;
 } | null {
   if (buffer.byteLength < 6) return null;
   const view = new DataView(buffer);
+
+  if (
+    buffer.byteLength >= 9 &&
+    view.getUint8(0) === BINARY_FRAME_MAGIC_0 &&
+    view.getUint8(1) === BINARY_FRAME_MAGIC_1
+  ) {
+    const idLen = view.getUint8(2);
+    const headerLen = 8 + idLen;
+    if (idLen === 0 || headerLen > buffer.byteLength) return null;
+    const seq = view.getUint32(4, false);
+    const id = TEXT_DECODER.decode(new Uint8Array(buffer, 8, idLen));
+    const payloadBuffer = buffer.slice(headerLen);
+    return { meta: { id, seq }, payloadBuffer };
+  }
+
+  // Legacy JSON header fallback
   const metaLen = view.getUint32(0, false);
   if (metaLen <= 0 || 4 + metaLen > buffer.byteLength) return null;
   const metaBytes = new Uint8Array(buffer, 4, metaLen);
   const payloadBuffer = buffer.slice(4 + metaLen);
   try {
-    const meta = JSON.parse(TEXT_DECODER.decode(metaBytes));
+    const meta = JSON.parse(TEXT_DECODER.decode(metaBytes)) as { id: string; seq: number };
     return { meta, payloadBuffer };
   } catch {
     return null;
@@ -791,16 +825,22 @@ export class DropBridgeEngine {
     }
   }
 
-  private enqueueHttpPost(body: Record<string, unknown>): Promise<void> {
-    const task = this.httpSendChain.then(async () => {
-      if (this.destroyed) return;
+  private async sendHttpSignalPost(body: Record<string, unknown>, retries = 0): Promise<void> {
+    if (this.destroyed) return;
+    for (let attempt = 0; attempt <= retries; attempt++) {
       try {
         const res = await fetch("/api/signal", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(body),
         });
-        if (!res.ok) return;
+        if (!res.ok) {
+          if (attempt < retries) {
+            await new Promise((r) => setTimeout(r, 80 * (attempt + 1)));
+            continue;
+          }
+          return;
+        }
         const data = (await res.json()) as {
           reannounce?: boolean;
           messages?: Record<string, unknown>[];
@@ -819,10 +859,18 @@ export class DropBridgeEngine {
             await this.handleSignalingMessage(msg);
           }
         }
+        return;
       } catch {
-        // transient network error; retry / offline inbox handles delivery
+        if (attempt < retries) {
+          await new Promise((r) => setTimeout(r, 80 * (attempt + 1)));
+          continue;
+        }
       }
-    });
+    }
+  }
+
+  private enqueueHttpPost(body: Record<string, unknown>): Promise<void> {
+    const task = this.httpSendChain.then(() => this.sendHttpSignalPost(body));
     this.httpSendChain = task.catch(() => {});
     return task;
   }
@@ -897,7 +945,7 @@ export class DropBridgeEngine {
       return 3000; // Keep open-DC peer discoverable within <=3s for fresh Share-Sheet launches
     }
     if (this.useRelayFallback) {
-      return this.incomingBuffers.size > 0 || this.activeOutgoingJob !== null ? 140 : 280;
+      return this.incomingBuffers.size > 0 || this.activeOutgoingJob !== null ? 70 : 280;
     }
     if (this.state.connectionState === "handshaking" || this.state.connectionState === "joining") {
       return 320;
@@ -1895,12 +1943,20 @@ export class DropBridgeEngine {
             resolve();
           };
           dc.addEventListener("bufferedamountlow", finish);
-          fallbackTimer = setTimeout(finish, 100);
+          fallbackTimer = setTimeout(finish, 20);
         });
       }
       if (this.dc && this.dc.readyState === "open") {
-        this.dc.send(buffer);
-        this.lastDcTxProgressAt = Date.now();
+        try {
+          this.dc.send(buffer);
+          this.lastDcTxProgressAt = Date.now();
+        } catch {
+          await new Promise((r) => setTimeout(r, 20));
+          if (this.dc && this.dc.readyState === "open") {
+            this.dc.send(buffer);
+            this.lastDcTxProgressAt = Date.now();
+          }
+        }
       }
     } else if (this.useRelayFallback) {
       if (this.signalingMode === "http") {
@@ -2519,19 +2575,23 @@ export class DropBridgeEngine {
         if (!id) return;
 
         if (!this.incomingBuffers.has(id)) {
+          const skipJsCrc = Boolean(msg.skipCrc);
           this.incomingBuffers.set(id, {
             itemId: id,
             name,
             size,
             mimeType,
             chunksBySeq: new Map(),
+            flushedBlob: new Blob([], { type: mimeType }),
+            pendingFlushParts: [],
+            pendingFlushBytes: 0,
             bytesReceived: 0,
             startedAt: performance.now(),
             lastUiTick: 0,
             lastAckTick: 0,
             nextExpectedSeq: 0,
             runningCrc: 0,
-            inOrder: true,
+            skipJsCrc,
           });
 
           const newItem: FileTransferItem = {
@@ -2562,22 +2622,29 @@ export class DropBridgeEngine {
         const buf = this.incomingBuffers.get(id);
         if (!buf) return;
 
-        const orderedSeqs = Array.from(buf.chunksBySeq.keys()).sort((a, b) => a - b);
-        const parts: BlobPart[] = [];
-        const useRunningCrc = buf.inOrder && buf.nextExpectedSeq === orderedSeqs.length;
-        let crc = useRunningCrc ? buf.runningCrc : 0;
+        const tailSeqs = Array.from(buf.chunksBySeq.keys()).sort((a, b) => a - b);
+        const finalParts: BlobPart[] = [buf.flushedBlob, ...buf.pendingFlushParts];
+        let crc = buf.runningCrc;
 
-        for (const seq of orderedSeqs) {
+        for (const seq of tailSeqs) {
           const chunkBuf = buf.chunksBySeq.get(seq)!;
-          if (!useRunningCrc) {
+          if (!buf.skipJsCrc) {
             crc = updateCrc32(crc, new Uint8Array(chunkBuf));
           }
-          parts.push(chunkBuf);
+          finalParts.push(chunkBuf);
+          buf.chunksBySeq.delete(seq);
         }
+        buf.pendingFlushParts = [];
+        buf.pendingFlushBytes = 0;
 
-        const blob = new Blob(parts, { type: buf.mimeType });
+        const blob = new Blob(finalParts, { type: buf.mimeType });
         const blobUrl = URL.createObjectURL(blob);
-        const verified = expectedCrc === undefined ? true : crc === expectedCrc;
+        const completeBytes = buf.bytesReceived === buf.size;
+        const verified = buf.skipJsCrc
+          ? completeBytes
+          : expectedCrc === undefined
+          ? completeBytes
+          : crc === expectedCrc && completeBytes;
         const elapsedSec = Math.max(0.015, (performance.now() - buf.startedAt) / 1000);
         const finalSpeedBps = buf.size > 0 ? Math.round(buf.size / elapsedSec) : 0;
 
@@ -2606,6 +2673,12 @@ export class DropBridgeEngine {
 
       case "file-cancel": {
         const id = String(msg.id || "");
+        const cancelledBuf = this.incomingBuffers.get(id);
+        if (cancelledBuf) {
+          cancelledBuf.chunksBySeq.clear();
+          cancelledBuf.pendingFlushParts = [];
+          cancelledBuf.pendingFlushBytes = 0;
+        }
         this.incomingBuffers.delete(id);
         this.updateFileItem(id, {
           status: "cancelled",
@@ -2634,15 +2707,29 @@ export class DropBridgeEngine {
     const buf = this.incomingBuffers.get(meta.id);
     if (!buf) return;
 
-    if (buf.chunksBySeq.has(meta.seq)) return;
+    if (buf.chunksBySeq.has(meta.seq) || meta.seq < buf.nextExpectedSeq) return;
 
     buf.chunksBySeq.set(meta.seq, payloadBuffer);
     buf.bytesReceived += payloadBuffer.byteLength;
-    if (buf.inOrder && meta.seq === buf.nextExpectedSeq) {
-      buf.runningCrc = updateCrc32(buf.runningCrc, new Uint8Array(payloadBuffer));
+
+    // Flush contiguous chunks strictly in order so Blob RAM stays bounded every 16MB
+    while (buf.chunksBySeq.has(buf.nextExpectedSeq)) {
+      const orderedBuf = buf.chunksBySeq.get(buf.nextExpectedSeq)!;
+      buf.chunksBySeq.delete(buf.nextExpectedSeq);
+      if (!buf.skipJsCrc) {
+        buf.runningCrc = updateCrc32(buf.runningCrc, new Uint8Array(orderedBuf));
+      }
+      buf.pendingFlushParts.push(orderedBuf);
+      buf.pendingFlushBytes += orderedBuf.byteLength;
       buf.nextExpectedSeq += 1;
-    } else {
-      buf.inOrder = false;
+
+      if (buf.pendingFlushBytes >= INCOMING_BLOB_FLUSH_BYTES) {
+        buf.flushedBlob = new Blob([buf.flushedBlob, ...buf.pendingFlushParts], {
+          type: buf.mimeType,
+        });
+        buf.pendingFlushParts = [];
+        buf.pendingFlushBytes = 0;
+      }
     }
 
     const now = performance.now();
@@ -2761,16 +2848,30 @@ export class DropBridgeEngine {
     const { file, itemId } = job;
     this.updateFileItem(itemId, { status: "transferring", deliveryMode: "live" });
 
+    const itemIdBytes = TEXT_ENCODER.encode(itemId);
+    if (job.skipJsCrc === undefined) {
+      const hasOpenWebRtc = Boolean(this.dc && this.dc.readyState === "open");
+      job.skipJsCrc = hasOpenWebRtc && file.size > LARGE_FILE_WEBRTC_CRC_SKIP_BYTES;
+    }
+    const skipJsCrc = job.skipJsCrc;
+
     this.sendControl({
       type: "file-meta",
       id: itemId,
       name: file.name,
       size: file.size,
       mimeType: file.type || "application/octet-stream",
+      skipCrc: skipJsCrc,
     });
+
+    if (!(this.dc && this.dc.readyState === "open") && this.useRelayFallback && this.signalingMode === "http") {
+      // Ensure file-meta lands on the signaling server before pipelined relay-bin chunks
+      await this.httpSendChain;
+    }
 
     const startedAt = performance.now();
     let lastUiTick = 0;
+    const relayInFlight = new Set<Promise<void>>();
 
     let pendingWindowPromise: Promise<ArrayBuffer> | null =
       job.offset < file.size
@@ -2779,11 +2880,13 @@ export class DropBridgeEngine {
 
     while (job.offset < file.size) {
       if (job.cancelled) {
+        if (relayInFlight.size > 0) await Promise.allSettled(relayInFlight);
         this.updateFileItem(itemId, { status: "cancelled", speedBps: 0, etaSeconds: null });
         return;
       }
 
       if (!this.isLivePeerReady()) {
+        if (relayInFlight.size > 0) await Promise.allSettled(relayInFlight);
         if (this.activeBond && job.offset === 0 && this.state.transportMode === "standby-inbox") {
           await this.uploadEncryptedOfflineFile(job, this.activeBond);
           return;
@@ -2810,22 +2913,50 @@ export class DropBridgeEngine {
       let localPos = 0;
       while (localPos < windowBytes.byteLength) {
         if (job.cancelled) {
+          if (relayInFlight.size > 0) await Promise.allSettled(relayInFlight);
           this.updateFileItem(itemId, { status: "cancelled", speedBps: 0, etaSeconds: null });
           return;
         }
         if (!this.isLivePeerReady()) {
+          if (relayInFlight.size > 0) await Promise.allSettled(relayInFlight);
           this.outgoingQueue.unshift(job);
           return;
         }
 
         const sliceLen = Math.min(chunkSize, windowBytes.byteLength - localPos);
         const bytes = windowBytes.subarray(localPos, localPos + sliceLen);
-        job.crc = updateCrc32(job.crc, bytes);
+        if (!skipJsCrc) {
+          job.crc = updateCrc32(job.crc, bytes);
+        }
 
-        const frame = encodeBinaryChunk({ id: itemId, seq: job.seq, offset: job.offset }, bytes);
-        if (this.dc && this.dc.readyState === "open" && this.dc.bufferedAmount <= BUFFER_HIGH_WATER) {
-          this.dc.send(frame);
-          this.lastDcTxProgressAt = Date.now();
+        const frame = encodeBinaryChunk(itemIdBytes, job.seq, bytes);
+        if (this.dc && this.dc.readyState === "open") {
+          if (this.dc.bufferedAmount <= BUFFER_HIGH_WATER) {
+            try {
+              this.dc.send(frame);
+              this.lastDcTxProgressAt = Date.now();
+            } catch {
+              await this.sendBinary(frame);
+            }
+          } else {
+            await this.sendBinary(frame);
+          }
+        } else if (this.useRelayFallback && this.signalingMode === "http") {
+          if (relayInFlight.size >= RELAY_MAX_CONCURRENT_POSTS) {
+            await Promise.race(relayInFlight);
+          }
+          const postPromise = this.sendHttpSignalPost(
+            {
+              action: "relay-bin",
+              room: this.state.roomCode,
+              peerId: this.httpPeerId,
+              payload: arrayBufferToBase64(frame),
+            },
+            1
+          ).finally(() => {
+            relayInFlight.delete(postPromise);
+          });
+          relayInFlight.add(postPromise);
         } else {
           await this.sendBinary(frame);
         }
@@ -2854,10 +2985,14 @@ export class DropBridgeEngine {
       }
     }
 
+    if (relayInFlight.size > 0) {
+      await Promise.all(relayInFlight);
+    }
+
     this.sendControl({
       type: "file-complete",
       id: itemId,
-      crc: job.crc,
+      crc: skipJsCrc ? undefined : job.crc,
     });
 
     const elapsedSec = Math.max(0.015, (performance.now() - startedAt) / 1000);

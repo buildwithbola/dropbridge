@@ -387,16 +387,24 @@ export function DesktopSplitView({
           <div className="my-4 flex-1 flex flex-col min-h-0">
             {/* Multi-file active queue banner */}
             {activeTransfers.length > 0 && activeTransfer && (
-              <div className="mb-3 flex items-center justify-between gap-3 rounded-xl border border-[#FF5A36]/30 bg-[#FF5A36]/10 px-3.5 py-2 text-xs">
-                <span className="font-semibold text-[var(--db-ink)] truncate">
-                  Streaming {activeTransfer.name}
-                  {activeTransfers.length > 1
-                    ? ` (+${activeTransfers.length - 1} queued)`
-                    : ""}
-                </span>
-                <span className="shrink-0 font-mono-code font-bold text-[#FF5A36]">
-                  {activeTransfer.progress}% · {formatSpeed(activeTransfer.speedBps)}
-                </span>
+              <div className="mb-3 space-y-1.5">
+                <div className="flex items-center justify-between gap-3 rounded-xl border border-[#FF5A36]/30 bg-[#FF5A36]/10 px-3.5 py-2 text-xs">
+                  <span className="font-semibold text-[var(--db-ink)] truncate">
+                    Streaming {activeTransfer.name}
+                    {activeTransfers.length > 1
+                      ? ` (+${activeTransfers.length - 1} queued)`
+                      : ""}
+                  </span>
+                  <span className="shrink-0 font-mono-code font-bold text-[#FF5A36]">
+                    {activeTransfer.progress}% · {formatSpeed(activeTransfer.speedBps)}
+                  </span>
+                </div>
+                {snapshot.transportMode === "encrypted-relay" &&
+                  activeTransfer.size >= 250 * 1024 * 1024 && (
+                    <p className="px-1 text-[11px] text-[var(--db-muted)]">
+                      Large file is using Relay E2EE (internet speed limit). Put both devices on the same Wi-Fi or hotspot for Direct LAN speed.
+                    </p>
+                  )}
               </div>
             )}
 
