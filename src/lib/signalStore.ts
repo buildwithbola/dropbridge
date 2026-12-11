@@ -87,6 +87,10 @@ function getRedis(): Redis | null {
   return globalStore.__DROPBRIDGE_REDIS__;
 }
 
+export function getSignalStoreBackend(): "redis" | "memory" {
+  return getRedis() ? "redis" : "memory";
+}
+
 export function normalizeSignalCode(raw: string): string {
   return String(raw || "")
     .toUpperCase()

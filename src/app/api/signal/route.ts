@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import {
   formatSignalDisplayCode,
   generateSignalRoomCode,
+  getSignalStoreBackend,
   normalizeSignalCode,
   pollPeerQueue,
   pushToOtherPeer,
@@ -35,6 +36,7 @@ export async function GET(request: NextRequest) {
 
   return NextResponse.json({
     ok: true,
+    store: getSignalStoreBackend(),
     messages: result.messages,
     hasMore: result.hasMore,
     peerOnline: result.peerOnline,
@@ -102,6 +104,7 @@ export async function POST(request: NextRequest) {
 
     return NextResponse.json({
       type: action === "reannounce-peer" ? "reannounced" : "room-created",
+      store: getSignalStoreBackend(),
       code: reg.code,
       displayCode: reg.displayCode || formatSignalDisplayCode(reg.code),
       peerId,
@@ -155,6 +158,7 @@ export async function POST(request: NextRequest) {
 
     return NextResponse.json({
       type: "room-joined",
+      store: getSignalStoreBackend(),
       code: reg.code,
       displayCode: reg.displayCode,
       peerId,
@@ -200,6 +204,7 @@ export async function POST(request: NextRequest) {
 
     return NextResponse.json({
       ok: true,
+      store: getSignalStoreBackend(),
       delivered: pushed.delivered,
       queueLen: pushed.queueLen,
       backpressure: pushed.backpressure,
@@ -212,6 +217,7 @@ export async function POST(request: NextRequest) {
   const polled = await pollPeerQueue(code, peerId);
   return NextResponse.json({
     ok: polled.registered,
+    store: getSignalStoreBackend(),
     reannounce: !polled.registered,
     peerOnline: polled.peerOnline,
     messages: polled.messages,

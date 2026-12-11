@@ -234,6 +234,7 @@ export class DropBridgeEngine {
   private dc: RTCDataChannel | null = null;
 
   private signalingMode: "ws" | "http" = "ws";
+  private remoteSignalStore: "redis" | "memory" | null = null;
   private httpPeerId = `p_${Math.random().toString(36).slice(2, 10)}`;
   private httpPollTimer: ReturnType<typeof setTimeout> | null = null;
   private httpSendChain: Promise<void> = Promise.resolve();
@@ -899,12 +900,16 @@ export class DropBridgeEngine {
         }
         const data = (await res.json()) as {
           ok?: boolean;
+          store?: string;
           delivered?: boolean;
           backpressure?: boolean;
           reannounce?: boolean;
           hasMore?: boolean;
           messages?: Record<string, unknown>[];
         };
+        if (data.store === "redis" || data.store === "memory") {
+          this.remoteSignalStore = data.store;
+        }
         if (data.reannounce) {
           sawReannounce = true;
           if (this.isDataChannelHealthy() || isRelayBin || body.action === "relay-json") {
@@ -1000,6 +1005,9 @@ export class DropBridgeEngine {
 
       if (!res.ok) throw new Error("Signaling HTTP error");
       const data = (await res.json()) as Record<string, unknown>;
+      if (data.store === "redis" || data.store === "memory") {
+        this.remoteSignalStore = data.store;
+      }
       this.emit({ signalingConnected: true, errorMessage: null });
 
       if (this.bootProbePending && typeof data.peerOnline === "boolean") {
@@ -1071,10 +1079,14 @@ export class DropBridgeEngine {
         );
         if (res.ok) {
           const data = (await res.json()) as {
+            store?: string;
             reannounce?: boolean;
             hasMore?: boolean;
             messages?: Record<string, unknown>[];
           };
+          if (data.store === "redis" || data.store === "memory") {
+            this.remoteSignalStore = data.store;
+          }
           hasMore = Boolean(data.hasMore);
           if (!this.state.signalingConnected) {
             this.emit({ signalingConnected: true, errorMessage: null });
@@ -3242,7 +3254,9 @@ export class DropBridgeEngine {
             relayBackpressure = false;
             if (relayFatalFailure) break;
           }
-          if (relayInFlight.size >= RELAY_MAX_CONCURRENT_POSTS) {
+          const maxConcurrentRelay =
+            this.remoteSignalStore === "memory" ? 1 : RELAY_MAX_CONCURRENT_POSTS;
+          if (relayInFlight.size >= maxConcurrentRelay) {
             await Promise.race(relayInFlight);
             if (relayFatalFailure) break;
           }
