@@ -255,7 +255,13 @@ export function TransferFeedItem({
                 </span>
               )}
               {isDone && (
-                <span className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400 font-medium">
+                <span
+                  className={`inline-flex items-center gap-1 font-medium ${
+                    item.verified === false && item.deliveryMode === "live"
+                      ? "text-amber-600 dark:text-amber-400"
+                      : "text-emerald-600 dark:text-emerald-400"
+                  }`}
+                >
                   <ShieldCheck className="h-3.5 w-3.5" />
                   {item.deliveryMode === "queued"
                     ? "Queued for delivery · Encrypted"
@@ -265,7 +271,7 @@ export function TransferFeedItem({
                       : "Delivered from queue"
                     : item.verified
                     ? "Verified lossless"
-                    : "Completed"}
+                    : "Completed (unverified)"}
                   {item.speedBps > 0 && (
                     <span className="font-mono-code text-[var(--db-muted)] font-normal">
                       · {formatSpeed(item.speedBps)}
@@ -321,7 +327,7 @@ export function TransferFeedItem({
           {isDone && item.blob && item.direction === "incoming" && (
             <button
               type="button"
-              onClick={() => downloadBlob(item.blob!, item.name)}
+              onClick={() => downloadBlob(item.blob!, item.name, item.blobUrl)}
               className="db-btn-coral inline-flex h-9 flex-1 sm:flex-initial items-center justify-center gap-1.5 rounded-xl px-3.5 text-xs font-semibold cursor-pointer"
             >
               <Download className="h-3.5 w-3.5" />

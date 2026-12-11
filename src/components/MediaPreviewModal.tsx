@@ -55,7 +55,7 @@ export function MediaPreviewModal({ item, onClose }: MediaPreviewModalProps) {
             {item.blob && (
               <button
                 type="button"
-                onClick={() => downloadBlob(item.blob!, item.name)}
+                onClick={() => downloadBlob(item.blob!, item.name, item.blobUrl)}
                 className="db-btn-coral inline-flex h-9 items-center gap-1.5 rounded-xl px-3.5 text-xs font-semibold cursor-pointer"
               >
                 <Download className="h-3.5 w-3.5" />

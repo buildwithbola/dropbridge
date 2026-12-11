@@ -99,8 +99,8 @@ export async function copyToClipboard(text: string): Promise<boolean> {
   }
 }
 
-export function downloadBlob(blob: Blob, filename: string): void {
-  const url = URL.createObjectURL(blob);
+export function downloadBlob(blob: Blob, filename: string, existingUrl?: string): void {
+  const url = existingUrl || URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;
   a.download = filename;
@@ -108,7 +108,9 @@ export function downloadBlob(blob: Blob, filename: string): void {
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);
-  setTimeout(() => URL.revokeObjectURL(url), 10_000);
+  if (!existingUrl) {
+    setTimeout(() => URL.revokeObjectURL(url), 120_000);
+  }
 }
 
 export async function downloadFilesAsZip(files: FileTransferItem[]): Promise<void> {

@@ -20,6 +20,7 @@ import type {
 } from "./types";
 import {
   detectDeviceInfo,
+  formatBytes,
   getPreviewType,
   isProbablyUrl,
   makeId,
@@ -31,7 +32,7 @@ import {
 const SAFE_CHUNK_SIZE = 32 * 1024; // 32KB fallback for Relay & older Safari SCTP
 const FAST_CHUNK_SIZE = 64 * 1024; // 64KB avoids UDP socket drops and SCTP cwnd collapse on Wi-Fi/LAN
 const ULTRA_CHUNK_SIZE = 64 * 1024; // 64KB cap prevents Chromium dcSctp send-queue OperationError
-const RELAY_HTTP_CHUNK_SIZE = 768 * 1024; // 768KB chunks for live HTTP Relay E2EE (~1MB Base64, under 4.5MB limit)
+const RELAY_HTTP_CHUNK_SIZE = 384 * 1024; // 384KB raw (~524KB Base64 JSON): fits Redis 1MB item cap & drains 3x per 1.65MB batch
 const RELAY_MAX_CONCURRENT_POSTS = 3; // Pipeline 3 concurrent relay-bin POSTs to hide HTTP RTT on large files
 const READ_WINDOW_SIZE = 4 * 1024 * 1024; // 4MB read-ahead window to keep Wi-Fi saturated
 const BUFFER_HIGH_WATER = 512 * 1024; // 512KB SCTP high-water mark avoids bufferbloat and cwnd collapse
@@ -60,12 +61,23 @@ interface IncomingBuffer {
   pendingFlushParts: BlobPart[];
   pendingFlushBytes: number;
   bytesReceived: number;
+  contiguousBytes: number;
   startedAt: number;
   lastUiTick: number;
   lastAckTick: number;
   nextExpectedSeq: number;
   runningCrc: number;
+  headCrc: number | null;
+  tailCrc: number | null;
   skipJsCrc: boolean;
+  pendingComplete?: {
+    expectedCrc?: number;
+    totalChunks?: number;
+    headCrc?: number;
+    tailCrc?: number;
+    retries: number;
+    timer: ReturnType<typeof setTimeout> | null;
+  };
 }
 
 interface OutgoingJob {
@@ -74,7 +86,10 @@ interface OutgoingJob {
   offset: number;
   seq: number;
   crc: number;
+  headCrc?: number;
+  tailCrc?: number;
   skipJsCrc?: boolean;
+  resumeRequested?: { offset: number; nextSeq: number };
   cancelled: boolean;
 }
 
@@ -259,6 +274,8 @@ export class DropBridgeEngine {
   private pendingIntent: { action: "create" | "join"; code?: string } | null = null;
 
   private incomingBuffers = new Map<string, IncomingBuffer>();
+  private dcMessageChain: Promise<void> = Promise.resolve();
+  private dcBlobDecodePending = 0;
   private abortControllers = new Map<string, AbortController>();
   private outgoingQueue: OutgoingJob[] = [];
   private activeOutgoingJob: OutgoingJob | null = null;
@@ -640,7 +657,7 @@ export class DropBridgeEngine {
       controller.abort();
       this.abortControllers.delete(itemId);
     }
-    this.incomingBuffers.delete(itemId);
+    this.clearIncomingBuffer(itemId);
     this.outgoingQueue = this.outgoingQueue.filter((j) => j.itemId !== itemId);
     if (this.isLivePeerReady()) {
       this.sendControl({ type: "file-cancel", id: itemId });
@@ -650,7 +667,26 @@ export class DropBridgeEngine {
     this.updateFileItem(itemId, { status: "cancelled", speedBps: 0, etaSeconds: null });
   }
 
+  private clearIncomingBuffer(id: string): void {
+    const buf = this.incomingBuffers.get(id);
+    if (!buf) return;
+    if (buf.pendingComplete?.timer) {
+      clearTimeout(buf.pendingComplete.timer);
+      buf.pendingComplete.timer = null;
+    }
+    buf.chunksBySeq.clear();
+    buf.pendingFlushParts = [];
+    buf.pendingFlushBytes = 0;
+    this.incomingBuffers.delete(id);
+  }
+
   private clearTimers(): void {
+    for (const buf of this.incomingBuffers.values()) {
+      if (buf.pendingComplete?.timer) {
+        clearTimeout(buf.pendingComplete.timer);
+        buf.pendingComplete.timer = null;
+      }
+    }
     if (this.fallbackTimer) {
       clearTimeout(this.fallbackTimer);
       this.fallbackTimer = null;
@@ -825,8 +861,22 @@ export class DropBridgeEngine {
     }
   }
 
-  private async sendHttpSignalPost(body: Record<string, unknown>, retries = 0): Promise<void> {
-    if (this.destroyed) return;
+  private async sendHttpSignalPost(
+    body: Record<string, unknown>,
+    retries = 0
+  ): Promise<{
+    ok: boolean;
+    delivered: boolean;
+    backpressure: boolean;
+    reannounce: boolean;
+    hasMore: boolean;
+  }> {
+    if (this.destroyed) {
+      return { ok: false, delivered: false, backpressure: false, reannounce: false, hasMore: false };
+    }
+    const isRelayBin = body.action === "relay-bin";
+    let sawReannounce = false;
+
     for (let attempt = 0; attempt <= retries; attempt++) {
       try {
         const res = await fetch("/api/signal", {
@@ -836,41 +886,88 @@ export class DropBridgeEngine {
         });
         if (!res.ok) {
           if (attempt < retries) {
-            await new Promise((r) => setTimeout(r, 80 * (attempt + 1)));
+            await new Promise((r) => setTimeout(r, Math.min(1500, 150 * (attempt + 1))));
             continue;
           }
-          return;
+          return {
+            ok: false,
+            delivered: false,
+            backpressure: false,
+            reannounce: sawReannounce,
+            hasMore: false,
+          };
         }
         const data = (await res.json()) as {
+          ok?: boolean;
+          delivered?: boolean;
+          backpressure?: boolean;
           reannounce?: boolean;
+          hasMore?: boolean;
           messages?: Record<string, unknown>[];
         };
         if (data.reannounce) {
-          if (this.isDataChannelHealthy()) {
-            void this.silentReannounceHttpPeer();
+          sawReannounce = true;
+          if (this.isDataChannelHealthy() || isRelayBin || body.action === "relay-json") {
+            this.lastReannounceAt = 0;
+            await this.silentReannounceHttpPeer();
           } else if (Date.now() - this.lastReannounceAt > 1500) {
             this.lastReannounceAt = Date.now();
             void this.startHttpSignaling();
+            return { ok: false, delivered: false, backpressure: false, reannounce: true, hasMore: false };
           }
-          return;
+          if (attempt < retries) {
+            await new Promise((r) => setTimeout(r, Math.min(1500, 150 * (attempt + 1))));
+            continue;
+          }
+          return { ok: false, delivered: false, backpressure: false, reannounce: true, hasMore: false };
         }
         if (Array.isArray(data.messages)) {
           for (const msg of data.messages) {
             await this.handleSignalingMessage(msg);
           }
         }
-        return;
+        if (isRelayBin && data.delivered === false) {
+          if (attempt < retries) {
+            await new Promise((r) => setTimeout(r, Math.min(1500, 200 * (attempt + 1))));
+            continue;
+          }
+          return {
+            ok: false,
+            delivered: false,
+            backpressure: Boolean(data.backpressure),
+            reannounce: false,
+            hasMore: Boolean(data.hasMore),
+          };
+        }
+        return {
+          ok: true,
+          delivered: data.delivered !== false,
+          backpressure: Boolean(data.backpressure),
+          reannounce: false,
+          hasMore: Boolean(data.hasMore),
+        };
       } catch {
         if (attempt < retries) {
-          await new Promise((r) => setTimeout(r, 80 * (attempt + 1)));
+          await new Promise((r) => setTimeout(r, Math.min(1500, 150 * (attempt + 1))));
           continue;
         }
       }
     }
+
+    return {
+      ok: false,
+      delivered: false,
+      backpressure: false,
+      reannounce: sawReannounce,
+      hasMore: false,
+    };
   }
 
   private enqueueHttpPost(body: Record<string, unknown>): Promise<void> {
-    const task = this.httpSendChain.then(() => this.sendHttpSignalPost(body));
+    const task = this.httpSendChain.then(async () => {
+      const retries = body.action === "signal" || body.action === "relay-json" ? 1 : 0;
+      await this.sendHttpSignalPost(body, retries);
+    });
     this.httpSendChain = task.catch(() => {});
     return task;
   }
@@ -929,7 +1026,7 @@ export class DropBridgeEngine {
         }
       }
 
-      this.scheduleHttpPoll();
+      this.scheduleHttpPoll(Boolean(data.hasMore) ? 0 : undefined);
     } catch {
       if (this.destroyed) return;
       this.emit({
@@ -966,6 +1063,7 @@ export class DropBridgeEngine {
         return;
       }
 
+      let hasMore = false;
       try {
         const res = await fetch(
           `/api/signal?room=${encodeURIComponent(this.state.roomCode)}&peerId=${encodeURIComponent(this.httpPeerId)}`,
@@ -974,8 +1072,10 @@ export class DropBridgeEngine {
         if (res.ok) {
           const data = (await res.json()) as {
             reannounce?: boolean;
+            hasMore?: boolean;
             messages?: Record<string, unknown>[];
           };
+          hasMore = Boolean(data.hasMore);
           if (!this.state.signalingConnected) {
             this.emit({ signalingConnected: true, errorMessage: null });
           }
@@ -999,7 +1099,7 @@ export class DropBridgeEngine {
         // transient network error; retry on next tick
       }
 
-      this.scheduleHttpPoll();
+      this.scheduleHttpPoll(hasMore ? 0 : undefined);
     }, delayMs);
   }
 
@@ -1364,17 +1464,25 @@ export class DropBridgeEngine {
 
   private handleConfirmedPeerLeft(): void {
     this.remoteSignalPeerId = null;
-    for (const [id, buf] of this.incomingBuffers.entries()) {
-      if (buf.bytesReceived < buf.size) {
+    for (const [id, buf] of Array.from(this.incomingBuffers.entries())) {
+      if (buf.pendingComplete?.timer) {
+        clearTimeout(buf.pendingComplete.timer);
+        buf.pendingComplete.timer = null;
+      }
+      if (buf.contiguousBytes < buf.size) {
         this.updateFileItem(id, {
           status: "failed",
+          bytesTransferred: buf.contiguousBytes,
           speedBps: 0,
           etaSeconds: null,
+          blob: undefined,
+          blobUrl: undefined,
+          verified: false,
           error: "Peer disconnected mid-transfer",
         });
       }
+      this.clearIncomingBuffer(id);
     }
-    this.incomingBuffers.clear();
     this.closePeerConnection();
     this.useRelayFallback = false;
     this.releaseWakeLock();
@@ -1739,25 +1847,46 @@ export class DropBridgeEngine {
       }
     };
 
-    dc.onmessage = async (event) => {
+    dc.onmessage = (event) => {
       this.lastDcRxAt = Date.now();
       if (this.iceDisconnectedTimer) {
         clearTimeout(this.iceDisconnectedTimer);
         this.iceDisconnectedTimer = null;
       }
 
-      if (event.data instanceof ArrayBuffer) {
-        this.handleBinaryFrame(event.data);
-      } else if (event.data instanceof Blob) {
-        this.handleBinaryFrame(await event.data.arrayBuffer());
-      } else if (typeof event.data === "string") {
-        try {
-          const parsed = JSON.parse(event.data);
-          this.handleControlMessage(parsed);
-        } catch {
-          // ignore malformed frames
+      const processFrame = (data: unknown) => {
+        if (data instanceof ArrayBuffer) {
+          this.handleBinaryFrame(data);
+        } else if (typeof data === "string") {
+          try {
+            const parsed = JSON.parse(data);
+            this.handleControlMessage(parsed);
+          } catch {
+            // ignore malformed frames
+          }
         }
+      };
+
+      if (event.data instanceof Blob) {
+        const blob = event.data;
+        this.dcBlobDecodePending += 1;
+        this.dcMessageChain = this.dcMessageChain.then(async () => {
+          try {
+            this.handleBinaryFrame(await blob.arrayBuffer());
+          } finally {
+            this.dcBlobDecodePending = Math.max(0, this.dcBlobDecodePending - 1);
+          }
+        });
+        return;
       }
+
+      if (this.dcBlobDecodePending > 0) {
+        const payload = event.data;
+        this.dcMessageChain = this.dcMessageChain.then(() => processFrame(payload));
+        return;
+      }
+
+      processFrame(event.data);
     };
 
     dc.onclose = () => {
@@ -1842,6 +1971,8 @@ export class DropBridgeEngine {
     this.sdpSentForCurrentPc = false;
     this.ignoreOffer = false;
     this.makingOffer = false;
+    this.dcMessageChain = Promise.resolve();
+    this.dcBlobDecodePending = 0;
     if (this.iceBatchTimer) {
       clearTimeout(this.iceBatchTimer);
       this.iceBatchTimer = null;
@@ -1924,7 +2055,7 @@ export class DropBridgeEngine {
     }
   }
 
-  private async sendBinary(buffer: ArrayBuffer): Promise<void> {
+  private async sendBinary(buffer: ArrayBuffer): Promise<boolean> {
     if (this.dc && this.dc.readyState === "open") {
       while (this.dc && this.dc.readyState === "open" && this.dc.bufferedAmount > BUFFER_HIGH_WATER) {
         await new Promise<void>((resolve) => {
@@ -1950,42 +2081,59 @@ export class DropBridgeEngine {
         try {
           this.dc.send(buffer);
           this.lastDcTxProgressAt = Date.now();
+          return true;
         } catch {
           await new Promise((r) => setTimeout(r, 20));
           if (this.dc && this.dc.readyState === "open") {
-            this.dc.send(buffer);
-            this.lastDcTxProgressAt = Date.now();
+            try {
+              this.dc.send(buffer);
+              this.lastDcTxProgressAt = Date.now();
+              return true;
+            } catch {
+              return false;
+            }
           }
         }
       }
+      return false;
     } else if (this.useRelayFallback) {
       if (this.signalingMode === "http") {
-        await this.enqueueHttpPost({
-          action: "relay-bin",
-          room: this.state.roomCode,
-          peerId: this.httpPeerId,
-          payload: arrayBufferToBase64(buffer),
-        });
-        return;
+        const res = await this.sendHttpSignalPost(
+          {
+            action: "relay-bin",
+            room: this.state.roomCode,
+            peerId: this.httpPeerId,
+            payload: arrayBufferToBase64(buffer),
+          },
+          4
+        );
+        return res.ok && res.delivered;
       }
       if (this.ws && this.ws.readyState === WebSocket.OPEN) {
         if (this.ws.bufferedAmount > BUFFER_HIGH_WATER) {
           await new Promise((r) => setTimeout(r, 25));
         }
         if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-          this.ws.send(buffer);
+          try {
+            this.ws.send(buffer);
+            return true;
+          } catch {
+            return false;
+          }
         }
       }
     }
+    return false;
   }
 
   private requestPendingResumes(): void {
     for (const buf of this.incomingBuffers.values()) {
-      if (buf.bytesReceived < buf.size) {
+      if (buf.contiguousBytes < buf.size) {
         this.sendControl({
           type: "file-resume-req",
           id: buf.itemId,
-          offset: buf.bytesReceived,
+          offset: buf.contiguousBytes,
+          nextSeq: buf.nextExpectedSeq,
         });
       }
     }
@@ -2586,11 +2734,14 @@ export class DropBridgeEngine {
             pendingFlushParts: [],
             pendingFlushBytes: 0,
             bytesReceived: 0,
+            contiguousBytes: 0,
             startedAt: performance.now(),
             lastUiTick: 0,
             lastAckTick: 0,
             nextExpectedSeq: 0,
             runningCrc: 0,
+            headCrc: null,
+            tailCrc: null,
             skipJsCrc,
           });
 
@@ -2619,67 +2770,30 @@ export class DropBridgeEngine {
       case "file-complete": {
         const id = String(msg.id || "");
         const expectedCrc = typeof msg.crc === "number" ? msg.crc : undefined;
+        const totalChunks = typeof msg.totalChunks === "number" ? msg.totalChunks : undefined;
+        const headCrc = typeof msg.headCrc === "number" ? msg.headCrc : undefined;
+        const tailCrc = typeof msg.tailCrc === "number" ? msg.tailCrc : undefined;
         const buf = this.incomingBuffers.get(id);
         if (!buf) return;
 
-        const tailSeqs = Array.from(buf.chunksBySeq.keys()).sort((a, b) => a - b);
-        const finalParts: BlobPart[] = [buf.flushedBlob, ...buf.pendingFlushParts];
-        let crc = buf.runningCrc;
-
-        for (const seq of tailSeqs) {
-          const chunkBuf = buf.chunksBySeq.get(seq)!;
-          if (!buf.skipJsCrc) {
-            crc = updateCrc32(crc, new Uint8Array(chunkBuf));
-          }
-          finalParts.push(chunkBuf);
-          buf.chunksBySeq.delete(seq);
+        if (buf.pendingComplete?.timer) {
+          clearTimeout(buf.pendingComplete.timer);
         }
-        buf.pendingFlushParts = [];
-        buf.pendingFlushBytes = 0;
-
-        const blob = new Blob(finalParts, { type: buf.mimeType });
-        const blobUrl = URL.createObjectURL(blob);
-        const completeBytes = buf.bytesReceived === buf.size;
-        const verified = buf.skipJsCrc
-          ? completeBytes
-          : expectedCrc === undefined
-          ? completeBytes
-          : crc === expectedCrc && completeBytes;
-        const elapsedSec = Math.max(0.015, (performance.now() - buf.startedAt) / 1000);
-        const finalSpeedBps = buf.size > 0 ? Math.round(buf.size / elapsedSec) : 0;
-
-        this.incomingBuffers.delete(id);
-        this.updateFileItem(id, {
-          status: "completed",
-          progress: 100,
-          bytesTransferred: buf.size,
-          speedBps: finalSpeedBps,
-          etaSeconds: null,
-          blob,
-          blobUrl,
-          verified,
-          deliveryMode: "live",
-        });
-        const completed = this.state.items.find(
-          (i): i is FileTransferItem => i.kind === "file" && i.id === id
-        );
-        if (completed && this.incomingCompleteCallback) {
-          this.incomingCompleteCallback(completed);
-        }
-        soundEngine.playTransferComplete();
-        this.maybeReleaseWakeLock();
+        buf.pendingComplete = {
+          expectedCrc,
+          totalChunks,
+          headCrc,
+          tailCrc,
+          retries: 0,
+          timer: null,
+        };
+        this.finalizeIncomingFile(id);
         break;
       }
 
       case "file-cancel": {
         const id = String(msg.id || "");
-        const cancelledBuf = this.incomingBuffers.get(id);
-        if (cancelledBuf) {
-          cancelledBuf.chunksBySeq.clear();
-          cancelledBuf.pendingFlushParts = [];
-          cancelledBuf.pendingFlushBytes = 0;
-        }
-        this.incomingBuffers.delete(id);
+        this.clearIncomingBuffer(id);
         this.updateFileItem(id, {
           status: "cancelled",
           speedBps: 0,
@@ -2692,12 +2806,125 @@ export class DropBridgeEngine {
       case "file-resume-req": {
         const id = String(msg.id || "");
         const offset = Number(msg.offset || 0);
-        if (this.activeOutgoingJob && this.activeOutgoingJob.itemId === id) {
-          this.activeOutgoingJob.offset = offset;
+        const rawNextSeq = msg.nextSeq;
+        const nextSeq =
+          typeof rawNextSeq === "number" && Number.isFinite(rawNextSeq) ? rawNextSeq : null;
+        const targetJob =
+          this.activeOutgoingJob && this.activeOutgoingJob.itemId === id
+            ? this.activeOutgoingJob
+            : this.outgoingQueue.find((j) => j.itemId === id);
+        if (targetJob && offset >= 0 && offset <= targetJob.file.size) {
+          if (nextSeq !== null && nextSeq >= 0) {
+            targetJob.resumeRequested = { offset, nextSeq };
+          } else if (targetJob !== this.activeOutgoingJob) {
+            targetJob.offset = offset;
+          }
         }
         break;
       }
     }
+  }
+
+  private finalizeIncomingFile(id: string): void {
+    const buf = this.incomingBuffers.get(id);
+    if (!buf || !buf.pendingComplete) return;
+
+    const meta = buf.pendingComplete;
+    const allChunksContiguous =
+      buf.contiguousBytes === buf.size &&
+      buf.chunksBySeq.size === 0 &&
+      (meta.totalChunks === undefined || buf.nextExpectedSeq === meta.totalChunks);
+
+    if (!allChunksContiguous) {
+      if (meta.retries < 10) {
+        if (meta.retries === 0 || meta.retries === 3 || meta.retries === 6) {
+          this.sendControl({
+            type: "file-resume-req",
+            id: buf.itemId,
+            offset: buf.contiguousBytes,
+            nextSeq: buf.nextExpectedSeq,
+          });
+        }
+        meta.retries += 1;
+        if (meta.timer) clearTimeout(meta.timer);
+        meta.timer = setTimeout(() => {
+          if (!this.destroyed) {
+            this.finalizeIncomingFile(id);
+          }
+        }, 300);
+        return;
+      }
+
+      this.clearIncomingBuffer(id);
+      this.updateFileItem(id, {
+        status: "failed",
+        bytesTransferred: buf.contiguousBytes,
+        speedBps: 0,
+        etaSeconds: null,
+        blob: undefined,
+        blobUrl: undefined,
+        verified: false,
+        error: `Transfer incomplete (${formatBytes(buf.contiguousBytes)} of ${formatBytes(buf.size)} received). Send again to avoid a corrupted file.`,
+      });
+      this.maybeReleaseWakeLock();
+      return;
+    }
+
+    if (meta.timer) {
+      clearTimeout(meta.timer);
+      meta.timer = null;
+    }
+
+    const blob = new Blob([buf.flushedBlob, ...buf.pendingFlushParts], { type: buf.mimeType });
+    buf.pendingFlushParts = [];
+    buf.pendingFlushBytes = 0;
+    this.incomingBuffers.delete(id);
+
+    const sizeOk = blob.size === buf.size;
+    const crcOk =
+      buf.skipJsCrc || meta.expectedCrc === undefined ? true : buf.runningCrc === meta.expectedCrc;
+    const headOk = meta.headCrc === undefined ? true : buf.headCrc === meta.headCrc;
+    const tailOk = meta.tailCrc === undefined ? true : buf.tailCrc === meta.tailCrc;
+    const verified = sizeOk && crcOk && headOk && tailOk;
+
+    if (!verified) {
+      this.updateFileItem(id, {
+        status: "failed",
+        bytesTransferred: buf.contiguousBytes,
+        speedBps: 0,
+        etaSeconds: null,
+        blob: undefined,
+        blobUrl: undefined,
+        verified: false,
+        error: "File integrity check failed. Please send the file again.",
+      });
+      this.maybeReleaseWakeLock();
+      return;
+    }
+
+    const blobUrl = URL.createObjectURL(blob);
+    const elapsedSec = Math.max(0.015, (performance.now() - buf.startedAt) / 1000);
+    const finalSpeedBps = buf.size > 0 ? Math.round(buf.size / elapsedSec) : 0;
+
+    this.updateFileItem(id, {
+      status: "completed",
+      progress: 100,
+      bytesTransferred: buf.size,
+      speedBps: finalSpeedBps,
+      etaSeconds: null,
+      blob,
+      blobUrl,
+      verified: true,
+      deliveryMode: "live",
+    });
+    const completed = this.state.items.find(
+      (i): i is FileTransferItem => i.kind === "file" && i.id === id
+    );
+    if (completed && this.incomingCompleteCallback) {
+      this.incomingCompleteCallback(completed);
+    }
+    soundEngine.playTransferComplete();
+    this.maybeReleaseWakeLock();
   }
 
   private handleBinaryFrame(buffer: ArrayBuffer): void {
@@ -2716,11 +2943,19 @@ export class DropBridgeEngine {
     while (buf.chunksBySeq.has(buf.nextExpectedSeq)) {
       const orderedBuf = buf.chunksBySeq.get(buf.nextExpectedSeq)!;
       buf.chunksBySeq.delete(buf.nextExpectedSeq);
+      const orderedView = new Uint8Array(orderedBuf);
       if (!buf.skipJsCrc) {
-        buf.runningCrc = updateCrc32(buf.runningCrc, new Uint8Array(orderedBuf));
+        buf.runningCrc = updateCrc32(buf.runningCrc, orderedView);
+      }
+      if (buf.nextExpectedSeq === 0) {
+        buf.headCrc = updateCrc32(0, orderedView);
+      }
+      if (buf.contiguousBytes + orderedBuf.byteLength >= buf.size) {
+        buf.tailCrc = updateCrc32(0, orderedView);
       }
       buf.pendingFlushParts.push(orderedBuf);
       buf.pendingFlushBytes += orderedBuf.byteLength;
+      buf.contiguousBytes += orderedBuf.byteLength;
       buf.nextExpectedSeq += 1;
 
       if (buf.pendingFlushBytes >= INCOMING_BLOB_FLUSH_BYTES) {
@@ -2732,6 +2967,17 @@ export class DropBridgeEngine {
       }
     }
 
+    if (
+      buf.pendingComplete &&
+      buf.contiguousBytes >= buf.size &&
+      buf.chunksBySeq.size === 0 &&
+      (buf.pendingComplete.totalChunks === undefined ||
+        buf.nextExpectedSeq >= buf.pendingComplete.totalChunks)
+    ) {
+      this.finalizeIncomingFile(buf.itemId);
+      return;
+    }
+
     const now = performance.now();
     if (
       this.dc &&
@@ -2740,20 +2986,20 @@ export class DropBridgeEngine {
       buf.bytesReceived < buf.size
     ) {
       buf.lastAckTick = now;
-      this.sendControl({ type: "file-ack", id: buf.itemId, received: buf.bytesReceived });
+      this.sendControl({ type: "file-ack", id: buf.itemId, received: buf.contiguousBytes });
     }
 
     if (now - buf.lastUiTick >= 90 || buf.bytesReceived >= buf.size) {
       buf.lastUiTick = now;
       const elapsedSec = Math.max(0.02, (now - buf.startedAt) / 1000);
-      const speedBps = buf.bytesReceived / elapsedSec;
-      const remaining = Math.max(0, buf.size - buf.bytesReceived);
+      const speedBps = buf.contiguousBytes / elapsedSec;
+      const remaining = Math.max(0, buf.size - buf.contiguousBytes);
       const etaSeconds = speedBps > 0 ? remaining / speedBps : null;
-      const progress = buf.size > 0 ? Math.min(99, Math.round((buf.bytesReceived / buf.size) * 100)) : 100;
+      const progress = buf.size > 0 ? Math.min(99, Math.round((buf.contiguousBytes / buf.size) * 100)) : 100;
 
       this.updateFileItem(buf.itemId, {
         status: "transferring",
-        bytesTransferred: buf.bytesReceived,
+        bytesTransferred: buf.contiguousBytes,
         progress,
         speedBps,
         etaSeconds,
@@ -2872,16 +3118,46 @@ export class DropBridgeEngine {
     const startedAt = performance.now();
     let lastUiTick = 0;
     const relayInFlight = new Set<Promise<void>>();
+    let relayBackpressure = false;
+    let relayFatalFailure = false;
 
     let pendingWindowPromise: Promise<ArrayBuffer> | null =
       job.offset < file.size
         ? file.slice(job.offset, Math.min(job.offset + READ_WINDOW_SIZE, file.size)).arrayBuffer()
         : null;
 
-    while (job.offset < file.size) {
+    while (job.offset < file.size || Boolean(job.resumeRequested)) {
+      if (job.resumeRequested) {
+        if (relayInFlight.size > 0) await Promise.allSettled(relayInFlight);
+        const req = job.resumeRequested;
+        job.resumeRequested = undefined;
+        job.offset = req.offset;
+        job.seq = req.nextSeq;
+        if (req.offset > 0) {
+          job.skipJsCrc = true;
+        }
+        pendingWindowPromise =
+          job.offset < file.size
+            ? file.slice(job.offset, Math.min(job.offset + READ_WINDOW_SIZE, file.size)).arrayBuffer()
+            : null;
+        continue;
+      }
+
       if (job.cancelled) {
         if (relayInFlight.size > 0) await Promise.allSettled(relayInFlight);
         this.updateFileItem(itemId, { status: "cancelled", speedBps: 0, etaSeconds: null });
+        return;
+      }
+
+      if (relayFatalFailure) {
+        if (relayInFlight.size > 0) await Promise.allSettled(relayInFlight);
+        this.updateFileItem(itemId, {
+          status: "failed",
+          verified: false,
+          speedBps: 0,
+          etaSeconds: null,
+          error: "Relay connection lost mid-transfer. Keep both devices open and try again.",
+        });
         return;
       }
 
@@ -2912,10 +3188,16 @@ export class DropBridgeEngine {
 
       let localPos = 0;
       while (localPos < windowBytes.byteLength) {
+        if (job.resumeRequested) {
+          break;
+        }
         if (job.cancelled) {
           if (relayInFlight.size > 0) await Promise.allSettled(relayInFlight);
           this.updateFileItem(itemId, { status: "cancelled", speedBps: 0, etaSeconds: null });
           return;
+        }
+        if (relayFatalFailure) {
+          break;
         }
         if (!this.isLivePeerReady()) {
           if (relayInFlight.size > 0) await Promise.allSettled(relayInFlight);
@@ -2925,25 +3207,44 @@ export class DropBridgeEngine {
 
         const sliceLen = Math.min(chunkSize, windowBytes.byteLength - localPos);
         const bytes = windowBytes.subarray(localPos, localPos + sliceLen);
-        if (!skipJsCrc) {
+        if (job.seq === 0) {
+          job.headCrc = updateCrc32(0, bytes);
+        }
+        if (job.offset + sliceLen >= file.size) {
+          job.tailCrc = updateCrc32(0, bytes);
+        }
+        if (!job.skipJsCrc) {
           job.crc = updateCrc32(job.crc, bytes);
         }
 
         const frame = encodeBinaryChunk(itemIdBytes, job.seq, bytes);
         if (this.dc && this.dc.readyState === "open") {
+          let sent = false;
           if (this.dc.bufferedAmount <= BUFFER_HIGH_WATER) {
             try {
               this.dc.send(frame);
               this.lastDcTxProgressAt = Date.now();
+              sent = true;
             } catch {
-              await this.sendBinary(frame);
+              sent = await this.sendBinary(frame);
             }
           } else {
-            await this.sendBinary(frame);
+            sent = await this.sendBinary(frame);
+          }
+          if (!sent) {
+            this.outgoingQueue.unshift(job);
+            return;
           }
         } else if (this.useRelayFallback && this.signalingMode === "http") {
+          if (relayBackpressure) {
+            if (relayInFlight.size > 0) await Promise.all(relayInFlight);
+            await new Promise((r) => setTimeout(r, 90));
+            relayBackpressure = false;
+            if (relayFatalFailure) break;
+          }
           if (relayInFlight.size >= RELAY_MAX_CONCURRENT_POSTS) {
             await Promise.race(relayInFlight);
+            if (relayFatalFailure) break;
           }
           const postPromise = this.sendHttpSignalPost(
             {
@@ -2952,13 +3253,22 @@ export class DropBridgeEngine {
               peerId: this.httpPeerId,
               payload: arrayBufferToBase64(frame),
             },
-            1
-          ).finally(() => {
-            relayInFlight.delete(postPromise);
-          });
+            5
+          )
+            .then((res) => {
+              if (res.backpressure) relayBackpressure = true;
+              if (!res.ok || !res.delivered) relayFatalFailure = true;
+            })
+            .finally(() => {
+              relayInFlight.delete(postPromise);
+            });
           relayInFlight.add(postPromise);
         } else {
-          await this.sendBinary(frame);
+          const sent = await this.sendBinary(frame);
+          if (!sent) {
+            this.outgoingQueue.unshift(job);
+            return;
+          }
         }
 
         job.offset += sliceLen;
@@ -2983,16 +3293,47 @@ export class DropBridgeEngine {
           });
         }
       }
+
+      if (relayInFlight.size > 0 && relayFatalFailure) {
+        await Promise.allSettled(relayInFlight);
+      }
+      if (job.offset >= file.size && relayInFlight.size > 0) {
+        await Promise.all(relayInFlight);
+      }
+      if (relayFatalFailure) {
+        this.updateFileItem(itemId, {
+          status: "failed",
+          verified: false,
+          speedBps: 0,
+          etaSeconds: null,
+          error: "Relay connection lost mid-transfer. Keep both devices open and try again.",
+        });
+        return;
+      }
     }
 
     if (relayInFlight.size > 0) {
       await Promise.all(relayInFlight);
     }
 
+    if (relayFatalFailure) {
+      this.updateFileItem(itemId, {
+        status: "failed",
+        verified: false,
+        speedBps: 0,
+        etaSeconds: null,
+        error: "Relay connection lost mid-transfer. Keep both devices open and try again.",
+      });
+      return;
+    }
+
     this.sendControl({
       type: "file-complete",
       id: itemId,
-      crc: skipJsCrc ? undefined : job.crc,
+      crc: job.skipJsCrc ? undefined : job.crc,
+      totalChunks: job.seq,
+      headCrc: job.headCrc,
+      tailCrc: job.tailCrc,
     });
 
     const elapsedSec = Math.max(0.015, (performance.now() - startedAt) / 1000);

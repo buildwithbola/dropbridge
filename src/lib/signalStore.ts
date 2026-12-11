@@ -30,12 +30,16 @@ export interface RegisterPeerResult {
     online: boolean;
   } | null;
   drainedMessages: Record<string, unknown>[];
+  hasMore: boolean;
 }
 
 const ROOM_TTL_SEC = 24 * 60 * 60; // 24 hours
 const QUEUE_TTL_SEC = 3600; // 1 hour
 const PEER_STALE_MS = 60_000;
 const PEER_ONLINE_MS = 25_000;
+const MAX_DRAIN_BYTES = 1_650_000; // ~1.65MB per HTTP drain (safely under Vercel 4.5MB response cap & fast on Redis REST)
+const MAX_DRAIN_ITEMS = 64;
+const RELAY_BACKPRESSURE_QUEUE_LEN = 6;
 const ALPHA = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 
 const globalStore = globalThis as unknown as {
@@ -130,22 +134,74 @@ function queueKey(code: string, peerId: string): string {
   return `db:v2:q:${code}:${peerId}`;
 }
 
-async function drainRedisQueue(redis: Redis, key: string): Promise<Record<string, unknown>[]> {
+async function drainRedisQueueBounded(
+  redis: Redis,
+  key: string,
+  maxBytes = MAX_DRAIN_BYTES,
+  maxItems = MAX_DRAIN_ITEMS
+): Promise<{ messages: Record<string, unknown>[]; hasMore: boolean }> {
   const script = `
-    local msgs = redis.call('LRANGE', KEYS[1], 0, -1)
-    if #msgs > 0 then
-      redis.call('DEL', KEYS[1])
+    local key = KEYS[1]
+    local maxBytes = tonumber(ARGV[1])
+    local maxItems = tonumber(ARGV[2])
+    local listLen = redis.call('LLEN', key)
+    if listLen == 0 then
+      return {{}, 0}
     end
-    return msgs
+    local out = {}
+    local totalBytes = 0
+    local limit = math.min(listLen, maxItems)
+    for i = 0, limit - 1 do
+      local item = redis.call('LINDEX', key, i)
+      if not item then break end
+      local len = #item
+      if i > 0 and (totalBytes + len > maxBytes) then
+        break
+      end
+      out[#out + 1] = item
+      totalBytes = totalBytes + len
+    end
+    local count = #out
+    if count >= listLen then
+      redis.call('DEL', key)
+      return {out, 0}
+    else
+      redis.call('LTRIM', key, count, -1)
+      return {out, listLen - count}
+    end
   `;
-  const raw = (await redis.eval(script, [key], [])) as unknown[];
-  if (!Array.isArray(raw)) return [];
-  const out: Record<string, unknown>[] = [];
+  const res = (await redis.eval(script, [key], [maxBytes, maxItems])) as
+    | [unknown[], number]
+    | null;
+  const raw = Array.isArray(res?.[0]) ? res[0] : [];
+  const remaining = Number(res?.[1] || 0);
+  const messages: Record<string, unknown>[] = [];
   for (const item of raw) {
     const parsed = parseJsonValue<Record<string, unknown>>(item);
-    if (parsed) out.push(parsed);
+    if (parsed) messages.push(parsed);
   }
-  return out;
+  return { messages, hasMore: remaining > 0 };
+}
+
+function drainMemQueueBounded(
+  queue: Record<string, unknown>[],
+  maxBytes = MAX_DRAIN_BYTES,
+  maxItems = MAX_DRAIN_ITEMS
+): { messages: Record<string, unknown>[]; hasMore: boolean } {
+  if (queue.length === 0) return { messages: [], hasMore: false };
+  const messages: Record<string, unknown>[] = [];
+  let totalBytes = 0;
+  const limit = Math.min(queue.length, maxItems);
+  let count = 0;
+  for (let i = 0; i < limit; i++) {
+    const approxBytes = JSON.stringify(queue[i]).length;
+    if (i > 0 && totalBytes + approxBytes > maxBytes) break;
+    messages.push(queue[i]);
+    totalBytes += approxBytes;
+    count++;
+  }
+  queue.splice(0, count);
+  return { messages, hasMore: queue.length > 0 };
 }
 
 export async function registerPeerInRoom(params: {
@@ -208,6 +264,7 @@ export async function registerPeerInRoom(params: {
         displayCode,
         otherPeer: null,
         drainedMessages: [],
+        hasMore: false,
       };
     }
 
@@ -218,6 +275,7 @@ export async function registerPeerInRoom(params: {
         displayCode,
         otherPeer: null,
         drainedMessages: [],
+        hasMore: false,
       };
     }
     if (!wasAlreadyRegistered && peersMap.size >= 2) {
@@ -227,6 +285,7 @@ export async function registerPeerInRoom(params: {
         displayCode,
         otherPeer: null,
         drainedMessages: [],
+        hasMore: false,
       };
     }
 
@@ -260,7 +319,7 @@ export async function registerPeerInRoom(params: {
     }
 
     await Promise.all(writeOps);
-    const drainedMessages = await drainRedisQueue(redis, queueKey(code, params.peerId));
+    const drained = await drainRedisQueueBounded(redis, queueKey(code, params.peerId));
 
     return {
       status: "ok",
@@ -273,7 +332,8 @@ export async function registerPeerInRoom(params: {
             online: now - (seenMap.get(other.peerId) || 0) < PEER_ONLINE_MS,
           }
         : null,
-      drainedMessages,
+      drainedMessages: drained.messages,
+      hasMore: drained.hasMore,
     };
   }
 
@@ -302,6 +362,7 @@ export async function registerPeerInRoom(params: {
         displayCode,
         otherPeer: null,
         drainedMessages: [],
+        hasMore: false,
       };
     }
 
@@ -323,6 +384,7 @@ export async function registerPeerInRoom(params: {
         displayCode,
         otherPeer: null,
         drainedMessages: [],
+        hasMore: false,
       };
     }
 
@@ -353,7 +415,7 @@ export async function registerPeerInRoom(params: {
     }
 
     const ownQueue = room.queues.get(params.peerId) || [];
-    const drainedMessages = ownQueue.splice(0, ownQueue.length);
+    const drained = drainMemQueueBounded(ownQueue);
 
     return {
       status: "ok",
@@ -366,7 +428,8 @@ export async function registerPeerInRoom(params: {
             online: now - (room.seen.get(other.peerId) || 0) < PEER_ONLINE_MS,
           }
         : null,
-      drainedMessages,
+      drainedMessages: drained.messages,
+      hasMore: drained.hasMore,
     };
   });
 }
@@ -377,6 +440,7 @@ export async function pollPeerQueue(
 ): Promise<{
   registered: boolean;
   messages: Record<string, unknown>[];
+  hasMore: boolean;
   peerOnline: boolean;
 }> {
   const code = normalizeSignalCode(codeRaw);
@@ -392,7 +456,7 @@ export async function pollPeerQueue(
     ]);
 
     if (!rawPeers || !rawPeers[peerId]) {
-      return { registered: false, messages: [], peerOnline: false };
+      return { registered: false, messages: [], hasMore: false, peerOnline: false };
     }
 
     let peerOnline = false;
@@ -405,20 +469,25 @@ export async function pollPeerQueue(
       }
     }
 
-    const [, , , messages] = await Promise.all([
+    const [, , , drained] = await Promise.all([
       redis.hset(sKey, { [peerId]: String(now) }),
       redis.expire(pKey, ROOM_TTL_SEC),
       redis.expire(sKey, ROOM_TTL_SEC),
-      drainRedisQueue(redis, queueKey(code, peerId)),
+      drainRedisQueueBounded(redis, queueKey(code, peerId)),
     ]);
 
-    return { registered: true, messages, peerOnline };
+    return {
+      registered: true,
+      messages: drained.messages,
+      hasMore: drained.hasMore,
+      peerOnline,
+    };
   }
 
   return withMemLock(code, async () => {
     const room = memRooms.get(code);
     if (!room || !room.peers.has(peerId)) {
-      return { registered: false, messages: [], peerOnline: false };
+      return { registered: false, messages: [], hasMore: false, peerOnline: false };
     }
 
     room.seen.set(peerId, now);
@@ -435,18 +504,28 @@ export async function pollPeerQueue(
     }
 
     const q = room.queues.get(peerId) || [];
-    const messages = q.splice(0, q.length);
-    return { registered: true, messages, peerOnline };
+    const drained = drainMemQueueBounded(q);
+    return {
+      registered: true,
+      messages: drained.messages,
+      hasMore: drained.hasMore,
+      peerOnline,
+    };
   });
 }
 
 export async function pushToOtherPeer(
   codeRaw: string,
   fromPeerId: string,
-  message: Record<string, unknown>
+  message: Record<string, unknown>,
+  options?: { skipOwnDrain?: boolean }
 ): Promise<{
   registered: boolean;
+  delivered: boolean;
+  queueLen: number;
+  backpressure: boolean;
   drainedMessages: Record<string, unknown>[];
+  hasMore: boolean;
   peerOnline: boolean;
 }> {
   const code = normalizeSignalCode(codeRaw);
@@ -462,7 +541,15 @@ export async function pushToOtherPeer(
     ]);
 
     if (!rawPeers || !rawPeers[fromPeerId]) {
-      return { registered: false, drainedMessages: [], peerOnline: false };
+      return {
+        registered: false,
+        delivered: false,
+        queueLen: 0,
+        backpressure: false,
+        drainedMessages: [],
+        hasMore: false,
+        peerOnline: false,
+      };
     }
 
     let otherPeerId: string | null = null;
@@ -481,21 +568,55 @@ export async function pushToOtherPeer(
       redis.hset(sKey, { [fromPeerId]: String(now) }),
       redis.expire(sKey, ROOM_TTL_SEC),
     ];
+    let pushPromise: Promise<number> | null = null;
 
     if (otherPeerId) {
       const qk = queueKey(code, otherPeerId);
-      ops.push(redis.rpush(qk, JSON.stringify(message)), redis.expire(qk, QUEUE_TTL_SEC));
+      pushPromise = redis.rpush(qk, JSON.stringify(message));
+      ops.push(pushPromise, redis.expire(qk, QUEUE_TTL_SEC));
     }
 
     await Promise.all(ops);
-    const drainedMessages = await drainRedisQueue(redis, queueKey(code, fromPeerId));
-    return { registered: true, drainedMessages, peerOnline };
+    const queueLen = pushPromise ? Number((await pushPromise) || 0) : 0;
+    const delivered = Boolean(otherPeerId);
+    const backpressure = queueLen >= RELAY_BACKPRESSURE_QUEUE_LEN;
+
+    if (options?.skipOwnDrain) {
+      return {
+        registered: true,
+        delivered,
+        queueLen,
+        backpressure,
+        drainedMessages: [],
+        hasMore: false,
+        peerOnline,
+      };
+    }
+
+    const own = await drainRedisQueueBounded(redis, queueKey(code, fromPeerId), 512_000, MAX_DRAIN_ITEMS);
+    return {
+      registered: true,
+      delivered,
+      queueLen,
+      backpressure,
+      drainedMessages: own.messages,
+      hasMore: own.hasMore,
+      peerOnline,
+    };
   }
 
   return withMemLock(code, async () => {
     const room = memRooms.get(code);
     if (!room || !room.peers.has(fromPeerId)) {
-      return { registered: false, drainedMessages: [], peerOnline: false };
+      return {
+        registered: false,
+        delivered: false,
+        queueLen: 0,
+        backpressure: false,
+        drainedMessages: [],
+        hasMore: false,
+        peerOnline: false,
+      };
     }
 
     room.seen.set(fromPeerId, now);
@@ -513,15 +634,40 @@ export async function pushToOtherPeer(
       }
     }
 
+    let queueLen = 0;
     if (otherPeerId) {
       const q = room.queues.get(otherPeerId) || [];
       q.push(message);
       room.queues.set(otherPeerId, q);
+      queueLen = q.length;
+    }
+
+    const delivered = Boolean(otherPeerId);
+    const backpressure = queueLen >= RELAY_BACKPRESSURE_QUEUE_LEN;
+
+    if (options?.skipOwnDrain) {
+      return {
+        registered: true,
+        delivered,
+        queueLen,
+        backpressure,
+        drainedMessages: [],
+        hasMore: false,
+        peerOnline,
+      };
     }
 
     const ownQueue = room.queues.get(fromPeerId) || [];
-    const drainedMessages = ownQueue.splice(0, ownQueue.length);
-    return { registered: true, drainedMessages, peerOnline };
+    const own = drainMemQueueBounded(ownQueue, 512_000, MAX_DRAIN_ITEMS);
+    return {
+      registered: true,
+      delivered,
+      queueLen,
+      backpressure,
+      drainedMessages: own.messages,
+      hasMore: own.hasMore,
+      peerOnline,
+    };
   });
 }
 

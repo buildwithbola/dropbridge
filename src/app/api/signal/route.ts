@@ -36,6 +36,7 @@ export async function GET(request: NextRequest) {
   return NextResponse.json({
     ok: true,
     messages: result.messages,
+    hasMore: result.hasMore,
     peerOnline: result.peerOnline,
   });
 }
@@ -106,6 +107,7 @@ export async function POST(request: NextRequest) {
       peerId,
       peerOnline: Boolean(reg.otherPeer?.online),
       messages: immediateMessages,
+      hasMore: reg.hasMore,
     });
   }
 
@@ -159,6 +161,7 @@ export async function POST(request: NextRequest) {
       peer: reg.otherPeer ? { peerId: reg.otherPeer.peerId, device: reg.otherPeer.device } : null,
       peerOnline: Boolean(reg.otherPeer?.online),
       messages: reg.drainedMessages,
+      hasMore: reg.hasMore,
     });
   }
 
@@ -174,20 +177,35 @@ export async function POST(request: NextRequest) {
   }
 
   if (action === "signal" || action === "relay-json" || action === "relay-bin") {
-    const pushed = await pushToOtherPeer(code, peerId, {
-      type: action,
-      from: peerId,
-      payload: body.payload,
-    });
+    const pushed = await pushToOtherPeer(
+      code,
+      peerId,
+      {
+        type: action,
+        from: peerId,
+        payload: body.payload,
+      },
+      { skipOwnDrain: action === "relay-bin" }
+    );
 
     if (!pushed.registered) {
-      return NextResponse.json({ ok: false, reannounce: true, messages: [] });
+      return NextResponse.json({
+        ok: false,
+        delivered: false,
+        reannounce: true,
+        messages: [],
+        hasMore: false,
+      });
     }
 
     return NextResponse.json({
       ok: true,
+      delivered: pushed.delivered,
+      queueLen: pushed.queueLen,
+      backpressure: pushed.backpressure,
       peerOnline: pushed.peerOnline,
       messages: pushed.drainedMessages,
+      hasMore: pushed.hasMore,
     });
   }
 
@@ -197,5 +215,6 @@ export async function POST(request: NextRequest) {
     reannounce: !polled.registered,
     peerOnline: polled.peerOnline,
     messages: polled.messages,
+    hasMore: polled.hasMore,
   });
 }
