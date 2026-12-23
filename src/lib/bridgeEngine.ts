@@ -234,12 +234,15 @@ export class DropBridgeEngine {
   private dc: RTCDataChannel | null = null;
 
   private signalingMode: "ws" | "http" = "ws";
-  private remoteSignalStore: "redis" | "memory" | null = null;
+  private remoteSignalStore: "redis" | "postgres" | "memory" | null = null;
   private httpPeerId = `p_${Math.random().toString(36).slice(2, 10)}`;
   private httpPollTimer: ReturnType<typeof setTimeout> | null = null;
   private httpSendChain: Promise<void> = Promise.resolve();
   private wsFailCount = 0;
   private lastReannounceAt = 0;
+  private lastUserActivityAt = Date.now();
+  private httpPollErrorStreak = 0;
+  private httpConnectErrorStreak = 0;
 
   private hostIdentity = { roomCode: "", pairSecret: "" };
   private activeBond: TrustedDevice | null = null;
@@ -471,6 +474,9 @@ export class DropBridgeEngine {
     this.useRelayFallback = false;
     this.trustedReconnectTargetCode = null;
     this.isRoomCreator = true;
+    this.lastUserActivityAt = Date.now();
+    this.httpPollErrorStreak = 0;
+    this.httpConnectErrorStreak = 0;
 
     if (!preferredCode) {
       this.hostIdentity = rotatePermanentHostIdentity();
@@ -514,6 +520,9 @@ export class DropBridgeEngine {
     this.remoteSignalPeerId = null;
     this.useRelayFallback = false;
     this.isRoomCreator = false;
+    this.lastUserActivityAt = Date.now();
+    this.httpPollErrorStreak = 0;
+    this.httpConnectErrorStreak = 0;
     this.pendingIntent = { action: "join", code: clean };
     this.emit({
       roomCode: clean,
@@ -569,6 +578,7 @@ export class DropBridgeEngine {
   }
 
   public sendText(rawText: string): boolean {
+    this.lastUserActivityAt = Date.now();
     const text = rawText.trim();
     if (!text) return false;
     if (!this.isTransportReady()) return false;
@@ -607,6 +617,7 @@ export class DropBridgeEngine {
   }
 
   public sendFiles(fileList: File[] | FileList): void {
+    this.lastUserActivityAt = Date.now();
     const files = Array.from(fileList || []).filter((f) => f && f.size >= 0);
     if (files.length === 0) return;
 
@@ -764,12 +775,18 @@ export class DropBridgeEngine {
 
     const wakeBridge = () => {
       if (this.destroyed) return;
+      this.lastUserActivityAt = Date.now();
+      this.httpPollErrorStreak = 0;
+      this.httpConnectErrorStreak = 0;
       if (this.activeBond) {
         void this.syncOfflineInbox();
       }
       if (this.isDataChannelHealthy()) {
         // Healthy direct P2P link stays untouched; send a quiet keepalive ping
         this.sendControl({ type: "dc-ping", ts: Date.now() });
+        if (this.signalingMode === "http" && !this.httpPollTimer) {
+          this.scheduleHttpPoll(0);
+        }
         return;
       }
       if (
@@ -779,6 +796,8 @@ export class DropBridgeEngine {
       ) {
         this.pendingIntent = { action: "create", code: this.state.roomCode };
         void this.startHttpSignaling();
+      } else if (this.signalingMode === "http" && !this.httpPollTimer) {
+        this.scheduleHttpPoll(0);
       }
     };
 
@@ -790,8 +809,13 @@ export class DropBridgeEngine {
       if (document.visibilityState === "visible") {
         const awayMs = this.hiddenAt > 0 ? Date.now() - this.hiddenAt : 0;
         this.hiddenAt = 0;
+        this.lastUserActivityAt = Date.now();
+        this.httpPollErrorStreak = 0;
+        this.httpConnectErrorStreak = 0;
         if (awayMs >= 3000) {
           wakeBridge();
+        } else if (this.signalingMode === "http" && !this.httpPollTimer) {
+          this.scheduleHttpPoll(0);
         }
       }
     };
@@ -907,7 +931,7 @@ export class DropBridgeEngine {
           hasMore?: boolean;
           messages?: Record<string, unknown>[];
         };
-        if (data.store === "redis" || data.store === "memory") {
+        if (data.store === "redis" || data.store === "postgres" || data.store === "memory") {
           this.remoteSignalStore = data.store;
         }
         if (data.reannounce) {
@@ -979,6 +1003,7 @@ export class DropBridgeEngine {
 
   private async startHttpSignaling(): Promise<void> {
     if (this.destroyed) return;
+    this.lastUserActivityAt = Date.now();
     if (this.httpPollTimer) {
       clearTimeout(this.httpPollTimer);
       this.httpPollTimer = null;
@@ -1005,9 +1030,11 @@ export class DropBridgeEngine {
 
       if (!res.ok) throw new Error("Signaling HTTP error");
       const data = (await res.json()) as Record<string, unknown>;
-      if (data.store === "redis" || data.store === "memory") {
+      if (data.store === "redis" || data.store === "postgres" || data.store === "memory") {
         this.remoteSignalStore = data.store;
       }
+      this.httpConnectErrorStreak = 0;
+      this.httpPollErrorStreak = 0;
       this.emit({ signalingConnected: true, errorMessage: null });
 
       if (this.bootProbePending && typeof data.peerOnline === "boolean") {
@@ -1037,54 +1064,93 @@ export class DropBridgeEngine {
       this.scheduleHttpPoll(Boolean(data.hasMore) ? 0 : undefined);
     } catch {
       if (this.destroyed) return;
+      this.httpConnectErrorStreak += 1;
+      const backoffMs = Math.min(15_000, 1800 * Math.pow(2, Math.min(3, this.httpConnectErrorStreak - 1)));
       this.emit({
         signalingConnected: false,
         errorMessage: this.activeBond ? null : "Reconnecting to DropBridge signaling…",
       });
-      this.reconnectTimer = setTimeout(() => this.startHttpSignaling(), 1800);
+      this.reconnectTimer = setTimeout(() => this.startHttpSignaling(), backoffMs);
     }
   }
 
   private getPollDelayMs(): number {
-    if (this.dc && this.dc.readyState === "open") {
-      return 3000; // Keep open-DC peer discoverable within <=3s for fresh Share-Sheet launches
-    }
+    const isHidden = typeof document !== "undefined" && document.visibilityState === "hidden";
+    const hasActiveTransfer =
+      this.incomingBuffers.size > 0 ||
+      this.activeOutgoingJob !== null ||
+      this.outgoingQueue.length > 0;
+
     if (this.useRelayFallback) {
-      return this.incomingBuffers.size > 0 || this.activeOutgoingJob !== null ? 70 : 280;
+      if (hasActiveTransfer) return 120;
+      return isHidden ? 15_000 : 1200;
+    }
+    if (this.dc && this.dc.readyState === "open") {
+      // WebRTC dc-ping handles 2.5s liveness; HTTP poll only keeps room presence warm.
+      return isHidden ? 30_000 : 8000;
     }
     if (this.state.connectionState === "handshaking" || this.state.connectionState === "joining") {
-      return 320;
+      return 420;
     }
-    return 900;
+    if (isHidden) {
+      return 30_000;
+    }
+
+    const idleMs = Date.now() - this.lastUserActivityAt;
+    if (idleMs < 30_000) return 1500;
+    if (idleMs < 180_000) return 3500;
+    return 7500;
   }
 
   private scheduleHttpPoll(overrideDelayMs?: number): void {
     if (this.destroyed || this.signalingMode !== "http") return;
-    if (this.httpPollTimer) clearTimeout(this.httpPollTimer);
+    if (this.httpPollTimer) {
+      clearTimeout(this.httpPollTimer);
+      this.httpPollTimer = null;
+    }
+
+    const isHidden = typeof document !== "undefined" && document.visibilityState === "hidden";
+    const hasActiveTransfer =
+      this.incomingBuffers.size > 0 ||
+      this.activeOutgoingJob !== null ||
+      this.outgoingQueue.length > 0;
+
+    // Pause idle background polling after 5 minutes hidden; visibilitychange/online wakes instantly.
+    if (
+      isHidden &&
+      !hasActiveTransfer &&
+      this.hiddenAt > 0 &&
+      Date.now() - this.hiddenAt > 5 * 60_000
+    ) {
+      return;
+    }
 
     const delayMs = typeof overrideDelayMs === "number" ? overrideDelayMs : this.getPollDelayMs();
 
     this.httpPollTimer = setTimeout(async () => {
+      this.httpPollTimer = null;
       if (this.destroyed || this.signalingMode !== "http") return;
       if (!this.state.roomCode) {
-        this.scheduleHttpPoll(500);
+        this.scheduleHttpPoll(1000);
         return;
       }
 
       let hasMore = false;
+      let nextErrorDelay: number | undefined;
       try {
         const res = await fetch(
           `/api/signal?room=${encodeURIComponent(this.state.roomCode)}&peerId=${encodeURIComponent(this.httpPeerId)}`,
           { cache: "no-store" }
         );
         if (res.ok) {
+          this.httpPollErrorStreak = 0;
           const data = (await res.json()) as {
             store?: string;
             reannounce?: boolean;
             hasMore?: boolean;
             messages?: Record<string, unknown>[];
           };
-          if (data.store === "redis" || data.store === "memory") {
+          if (data.store === "redis" || data.store === "postgres" || data.store === "memory") {
             this.remoteSignalStore = data.store;
           }
           hasMore = Boolean(data.hasMore);
@@ -1106,12 +1172,22 @@ export class DropBridgeEngine {
               await this.handleSignalingMessage(msg);
             }
           }
+        } else {
+          this.httpPollErrorStreak += 1;
+          if (this.httpPollErrorStreak >= 2 && !this.isDataChannelHealthy()) {
+            this.emit({ signalingConnected: false });
+          }
+          nextErrorDelay = Math.min(15_000, 1800 * this.httpPollErrorStreak);
         }
       } catch {
-        // transient network error; retry on next tick
+        this.httpPollErrorStreak += 1;
+        if (this.httpPollErrorStreak >= 2 && !this.isDataChannelHealthy()) {
+          this.emit({ signalingConnected: false });
+        }
+        nextErrorDelay = Math.min(15_000, 1800 * this.httpPollErrorStreak);
       }
 
-      this.scheduleHttpPoll(hasMore ? 0 : undefined);
+      this.scheduleHttpPoll(hasMore ? 0 : nextErrorDelay);
     }, delayMs);
   }
 
